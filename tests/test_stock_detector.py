@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 
 from src.main import (
     check_product, 
@@ -16,6 +17,9 @@ from src.main import (
     contains_phrase,
     setup_logging,
     logger,
+    load_env_file,
+    build_restock_message,
+    send_discord_notification,
     DEFAULT_HEADERS,
     IN_STOCK,
     OUT_OF_STOCK, 
@@ -772,3 +776,85 @@ def test_setup_logging_twice_does_not_duplicate_handlers(tmp_path, clean_logger)
     setup_logging(log_path)
 
     assert len(logger.handlers) == 2 # one console + one file, not four
+
+# --- Discord notifications (step 9) ---
+"""
+None of these tests talk to the real Discord. Like the fetch_page tests, we replace
+httpx.post with a fake function that writes down what it was asked to send and
+answers with whatever status code we choose.
+"""
+FAKE_WEBHOOK = "https://discord.com/api/webhooks/123/secret-token"
+
+def make_fake_post(status_code, calls):
+    def fake_post(url, **kwargs):
+        calls.append({"url": url, **kwargs})
+        return httpx.Response(status_code, request=httpx.Request("POST", url))
+    return fake_post
+
+def test_build_restock_message_has_name_and_url():
+    message = build_restock_message("Pokemon Box", "https://shop.example/box")
+
+    assert "Pokemon Box" in message
+    assert "https://shop.example/box" in message
+
+def test_send_discord_notification_posts_message(monkeypatch):
+    calls = []
+    monkeypatch.setattr("src.main.httpx.post", make_fake_post(204, calls))
+
+    result = send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
+
+    assert result is True
+    assert calls[0]["url"] == FAKE_WEBHOOK
+    assert calls[0]["json"] == {"content": "Back in stock!"}
+
+def test_send_discord_notification_failure_returns_false(monkeypatch, caplog):
+    monkeypatch.setattr("src.main.httpx.post", make_fake_post(404, []))
+
+    result = send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
+
+    assert result is False
+    assert any(record.levelno == logging.WARNING for record in caplog.records)
+
+def test_send_discord_notification_never_logs_the_secret_link(monkeypatch, caplog):
+    monkeypatch.setattr("src.main.httpx.post", make_fake_post(404, []))
+
+    send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
+
+    assert "secret-token" not in caplog.text
+
+def test_send_discord_notification_handles_no_connection(monkeypatch):
+    def fail_post(url, **kwargs):
+        raise httpx.ConnectError("No internet")
+    monkeypatch.setattr("src.main.httpx.post", fail_post)
+
+    assert send_discord_notification(FAKE_WEBHOOK, "Back in stock!") is False
+
+def test_load_env_file_reads_values(tmp_path, monkeypatch):
+    # Give this test an empty, pretend set of environment variables.
+    # monkeypatch puts the real one back when the test ends, so nothing leaks into other tests.
+    monkeypatch.setattr(os, "environ", {})
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "# a comment\n"
+        "\n"
+        "STOCK_TEST_URL=https://example.com/a=b\n"
+        'STOCK_TEST_QUOTED="hello"\n',
+        encoding="utf-8",
+    )
+
+    load_env_file(env_file)
+
+    assert os.environ["STOCK_TEST_URL"] == "https://example.com/a=b" # only the first "=" splits
+    assert os.environ["STOCK_TEST_QUOTED"] == "hello" # quotes removed
+
+def test_load_env_file_does_not_replace_existing_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "environ", {"STOCK_TEST_URL": "from-windows"})
+    env_file = tmp_path / ".env"
+    env_file.write_text("STOCK_TEST_URL=from-file\n", encoding="utf-8")
+
+    load_env_file(env_file)
+
+    assert os.environ["STOCK_TEST_URL"] == "from-windows"
+
+def test_load_env_file_missing_file_is_fine(tmp_path):
+    load_env_file(tmp_path / "no_such_file.env") # must not raise an error

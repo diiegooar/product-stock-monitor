@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import re
+import sys
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -260,6 +262,70 @@ def fetch_page(url):
     response.raise_for_status()
     return response.text
 
+def load_env_file(env_path):
+    """
+    Reads secret settings from a ".env" file and stores them as environment variables.
+
+    A .env file is a plain text file with one setting per line, like:
+        DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
+    Lines that are empty or start with # are ignored.
+
+    Environment variables are named values that every program on the computer can read,
+    with os.environ.get("NAME"). Keeping secrets there (instead of in the code or in
+    products.json) means they never end up on GitHub: .env is listed in .gitignore.
+
+    A variable that already exists is NOT replaced, so a value set in Windows wins over .env.
+    """
+    if not env_path.exists():
+        return
+
+    for line in env_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line == "" or line.startswith("#") or "=" not in line:
+            continue
+
+        # partition splits at the FIRST "=" only: "KEY=a=b" -> ("KEY", "=", "a=b")
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'") # allow KEY="value" with quotes
+
+        if key not in os.environ:
+            os.environ[key] = value
+
+def build_restock_message(name, url):
+    # The text that will appear in Discord. "\n" is a line break.
+    return f"🟢 **{name}** is back in stock!\n{url}"
+
+def send_discord_notification(webhook_url, message):
+    """
+    Sends a message to a Discord channel through a "webhook".
+
+    A webhook is a special secret link Discord gives you. Sending data to it
+    (an HTTP POST request, the same kind a browser sends when you submit a form)
+    makes the message appear in your channel.
+
+    - json={"content": message}: Discord expects the text under the name "content"
+    - returns True if Discord accepted it, False if something went wrong.
+      A failed notification must never stop the stock check, so we log it instead of crashing.
+    """
+    try:
+        response = httpx.post(webhook_url, json={"content": message}, timeout=10)
+        response.raise_for_status()
+        return True
+    except httpx.HTTPStatusError as error:
+        # Discord answered, but with an error code (e.g. 404 = the webhook was deleted).
+        # We log only the code: the full error text contains the secret webhook link,
+        # and we don't want that written into the log file.
+        logger.warning(
+            "Could not send Discord notification: Discord answered %s",
+            error.response.status_code,
+        )
+        return False
+    except httpx.HTTPError as error:
+        # We never reached Discord (no internet, timeout...). Again, no link in the log.
+        logger.warning("Could not send Discord notification: %s", type(error).__name__)
+        return False
+
 # This function reads the JSON file and converts it into Python data. The result is a list of dictionaries
 def load_products(config_path):
     try:
@@ -283,6 +349,24 @@ def main():
 
     # Configure logging first, so everything after this point is recorded
     setup_logging(project_root / "logs" / "stock_monitor.log")
+
+    # Read the secret Discord link from the .env file in the project folder
+    load_env_file(project_root / ".env")
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip() # "" if it isn't set
+    if not webhook_url:
+        logger.warning("DISCORD_WEBHOOK_URL is not set: restocks will only appear in the log")
+
+    # sys.argv is the list of words typed after "python": ["src/main.py", "--test-notification"]
+    # This lets you check your Discord setup without waiting for a real restock
+    if "--test-notification" in sys.argv[1:]:
+        if webhook_url and send_discord_notification(
+            webhook_url, "✅ Test message from Stock monitor: notifications work!"
+        ):
+            logger.info("Test notification sent. Check your Discord channel")
+        else:
+            logger.error("Test notification was not sent")
+        return
+
     logger.info("Stock check started")
 
     config_path = project_root / "config" / "products.json"
@@ -328,6 +412,8 @@ def main():
 
             if has_restocked(previous_status, current_status):
                 logger.info("RESTOCKED: %s", name)
+                if webhook_url:
+                    send_discord_notification(webhook_url, build_restock_message(name, url))
             if current_status in (IN_STOCK, OUT_OF_STOCK):
                 stock_data[name] = current_status
         else:
