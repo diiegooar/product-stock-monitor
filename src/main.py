@@ -1,5 +1,7 @@
 import json
+import logging
 import re
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -8,6 +10,44 @@ import httpx
 IN_STOCK = "IN_STOCK"
 OUT_OF_STOCK = "OUT_OF_STOCK"
 UNKNOWN = "UNKNOWN"
+
+# One logger for the whole app. We use a fixed name instead of __name__ because
+# __name__ is "__main__" when you run "python src/main.py" but "src.main" in the tests.
+logger = logging.getLogger("stock_monitor")
+
+def setup_logging(log_path, level=logging.INFO):
+    """
+    Sends log messages to two places (each place is a "handler"):
+    - the console: short format, so the terminal stays readable
+    - a log file: with date and time, so you can see what happened while you weren't watching
+    RotatingFileHandler starts a new file when the current one reaches maxBytes and keeps
+    backupCount old ones (stock_monitor.log.1, .2, .3), so the log never grows forever.
+    encoding="utf-8" is needed on Windows, otherwise "Añadir" or "€" could fail to be written.
+    """
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Remove handlers from a previous call, so calling this twice doesn't print every line twice
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+
+    console_handler = logging.StreamHandler()
+    console_handler.setFormatter(logging.Formatter("%(levelname)-8s %(message)s"))
+
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=1_000_000,
+        backupCount=3,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(logging.Formatter(
+        "%(asctime)s %(levelname)-8s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    ))
+
+    logger.setLevel(level) # Messages below this level (e.g. DEBUG when level is INFO) are ignored
+    logger.addHandler(console_handler)
+    logger.addHandler(file_handler)
 
 # HTTP headers sent with every request so the shop sees a normal browser, not a script.
 # - User-Agent: identifies the "browser". httpx's default ("python-httpx/x.y") is often blocked.
@@ -107,9 +147,9 @@ def detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text):
 
 def save_stock_data(data_path, stock_data):
     if not isinstance(stock_data, dict):
-        print("Error: stock_data.json must contain a dictionary")
+        logger.error("Stock data must be a dictionary, got %s", type(stock_data).__name__)
         return False
-    
+
     try:
         data_path.parent.mkdir(parents=True, exist_ok=True) # exist_ok=True means don't fail if the folder is already there
         with open(data_path, 'w', encoding='utf-8') as file:
@@ -117,7 +157,7 @@ def save_stock_data(data_path, stock_data):
             return True
 
     except OSError as error:
-        print(f"Error: saving stock data: {error}")
+        logger.error("Could not save stock data to %s: %s", data_path, error)
         return False
 
 def load_stock_data(data_path):
@@ -125,15 +165,17 @@ def load_stock_data(data_path):
         with open(data_path, 'r', encoding='utf-8') as file:
             stock_data = json.load(file)
             if not isinstance(stock_data, dict):
-                    print("Error: stock_data.json must contain a dictionary")
+                    logger.error("%s must contain a dictionary", data_path)
                     return None
-    
+
         return stock_data
-            
+
     except FileNotFoundError:
+        # Normal on the first run: there is no saved data yet
+        logger.debug("No stock data at %s yet, starting empty", data_path)
         return {}
-    except json.JSONDecodeError:
-        print("Error: stock_data.json contains invalid JSON")
+    except json.JSONDecodeError as error:
+        logger.error("%s contains invalid JSON: %s", data_path, error)
         return None
 
 def has_restocked(previous_status, current_status):
@@ -224,26 +266,31 @@ def load_products(config_path):
         with open(config_path, "r", encoding="utf-8") as file: # This statement opens the file and automatically closes it when the block finishes
             products = json.load(file) # Parses the JSON content into Python objects
             if not isinstance(products, list):
-                print("Error: products.json must contain a list")
+                logger.error("%s must contain a list", config_path)
                 return None
 
             return products
-        
+
     except FileNotFoundError:
-            print("File couldn't be found")
-            return None   
-    except json.JSONDecodeError:
-        print("Error: products.json contains invalid JSON")
+        logger.error("Product config not found: %s", config_path)
+        return None
+    except json.JSONDecodeError as error:
+        logger.error("%s contains invalid JSON: %s", config_path, error)
         return None
     
 def main():
     project_root = Path(__file__).resolve().parent.parent # It locates the project's root directory based on where main.py lives. .resolve() turns path into its absolute resolved form
+
+    # Configure logging first, so everything after this point is recorded
+    setup_logging(project_root / "logs" / "stock_monitor.log")
+    logger.info("Stock check started")
+
     config_path = project_root / "config" / "products.json"
 
     products = load_products(config_path)
 
     if products is None:
-        print("Error: Couldn't load products")
+        logger.error("Stopping: could not load products")
         return
 
     data_path = project_root / "data" / "stock_data.json"
@@ -251,12 +298,13 @@ def main():
     stock_data = load_stock_data(data_path) # If you load the data after the loop, you won't have the previous statuses available when checking each product. So we load the data before
 
     if stock_data is None:
-        print("Error: Couldn't load stock data")
+        logger.error("Stopping: could not load stock data")
         return
 
-    for product in products:
+    # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
+    for position, product in enumerate(products, start=1):
         if not is_valid_product(product):
-            print("Invalid product configuration. Skipping")
+            logger.warning("Product #%d in products.json is invalid. Skipping", position)
             continue
         
         name = product["name"]
@@ -268,29 +316,28 @@ def main():
 
         previous_status = stock_data.get(name)
 
-        print(f"\nChecking: {name}")
-        print(f"URL: {url}")
+        logger.info("Checking %s", name)
+        logger.debug("URL: %s", url)
 
         result = check_product(url, selectors, in_stock_text, out_of_stock_text)
 
         if result["error"] is None:
             current_status = result["status"]
 
-            print(f"Availability: {current_status}")
+            logger.info("%s: %s", name, current_status)
 
             if has_restocked(previous_status, current_status):
-                print(f"RESTOCKED: {name}")
+                logger.info("RESTOCKED: %s", name)
             if current_status in (IN_STOCK, OUT_OF_STOCK):
                 stock_data[name] = current_status
         else:
-            print(f"Check failed: {result['error']}")
+            # One product failing is not fatal: we log it and move on to the next one
+            logger.warning("Check failed for %s: %s", name, result["error"])
 
     if save_stock_data(data_path, stock_data):
-        print("File saved succesfully")
-    else: 
-        print("Error: File couldn't be saved")
+        logger.debug("Stock data saved to %s", data_path)
 
-
+    logger.info("Stock check finished")
 
 if __name__ == "__main__":
     main()
