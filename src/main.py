@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 
 from bs4 import BeautifulSoup
@@ -30,34 +31,73 @@ def extract_element_text(html, selectors):
         found_element = soup.select_one(selector)
         if not found_element:
             continue
-        return found_element.get_text(strip=True)
+        # " " is the separator between the texts of nested tags. Without it,
+        # <button>Añadir al carrito<span>29,99 €</span></button> becomes
+        # "Añadir al carrito29,99 €" and the words get glued together
+        return found_element.get_text(" ", strip=True)
 
     return None
+
+def normalize_text(text):
+    """
+    Makes two texts comparable:
+    - text.split() with no arguments splits on ANY whitespace (spaces, tabs, newlines,
+      non-breaking spaces "\\xa0" that shops love to use) and drops the empty pieces
+    - " ".join(...) glues the words back with exactly one space between them
+    - casefold() is a stronger lower(): made for case-insensitive comparisons
+    """
+    return " ".join(text.split()).casefold()
+
+def contains_phrase(text, phrase):
+    """
+    True if phrase appears in text as whole words.
+    - re.escape(phrase) treats characters like "." or "+" literally, not as regex symbols
+    - (?<!\\w) means "not preceded by a letter/digit", (?!\\w) "not followed by one",
+      so "disponible" matches "disponible ahora" but NOT "indisponible"
+    """
+    pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+    return re.search(pattern, text) is not None
 
 def is_in_stock(button_text, in_stock_text, out_of_stock_text):
     if button_text is None:
         return UNKNOWN
 
-    button_text = button_text.strip().lower()
+    text = normalize_text(button_text)
 
-    normalized_in_stock_text = [
-        phrase.strip().lower()
+    # Which phrases of each list appear inside the button text?
+    in_matches = {
+        normalize_text(phrase)
         for phrase in in_stock_text
-        ]
-
-    normalized_out_of_stock_text = [
-        phrase.strip().lower()
+        if contains_phrase(text, normalize_text(phrase))
+    }
+    out_matches = {
+        normalize_text(phrase)
         for phrase in out_of_stock_text
-    ]
+        if contains_phrase(text, normalize_text(phrase))
+    }
 
-    if button_text in normalized_in_stock_text and button_text in normalized_out_of_stock_text:
+    # A match that is only part of a longer match doesn't count:
+    # in "no disponible", the in-stock phrase "disponible" is just a piece of
+    # the out-of-stock phrase "no disponible", so the longer, more specific one wins.
+    all_matches = in_matches | out_matches
+
+    def is_part_of_longer_match(phrase):
+        return any(
+            other != phrase and contains_phrase(other, phrase)
+            for other in all_matches
+        )
+
+    in_matches = {phrase for phrase in in_matches if not is_part_of_longer_match(phrase)}
+    out_matches = {phrase for phrase in out_matches if not is_part_of_longer_match(phrase)}
+
+    # Signals from both lists (or the same phrase in both) -> we can't be sure
+    if in_matches and out_matches:
         return UNKNOWN
-    if button_text in normalized_in_stock_text:
+    if in_matches:
         return IN_STOCK
-    elif button_text in normalized_out_of_stock_text:
+    if out_matches:
         return OUT_OF_STOCK
-    else:
-        return UNKNOWN
+    return UNKNOWN
 
 
 def detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text):

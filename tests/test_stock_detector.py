@@ -11,6 +11,8 @@ from src.main import (
     is_in_stock,
     detect_stock_from_html,
     fetch_page,
+    normalize_text,
+    contains_phrase,
     DEFAULT_HEADERS,
     IN_STOCK,
     OUT_OF_STOCK, 
@@ -625,3 +627,74 @@ def test_check_product_reports_blocked_request(monkeypatch):
 
     assert result["status"] is None
     assert "403" in result["error"]
+
+# --- Flexible text matching (step 8) ---
+
+SPANISH_IN_STOCK = ["Añadir al carrito", "Disponible"]
+SPANISH_OUT_OF_STOCK = ["No disponible", "Agotado"]
+
+def test_normalize_text_collapses_whitespace_and_case():
+    # "\xa0" is a non-breaking space, very common in shop HTML
+    assert normalize_text("  Añadir\n  al\xa0CARRITO ") == "añadir al carrito"
+
+def test_contains_phrase_matches_whole_words_only():
+    assert contains_phrase("disponible ahora", "disponible") is True
+    assert contains_phrase("indisponible", "disponible") is False
+
+def test_phrase_with_extra_text_is_in_stock():
+    assert is_in_stock(
+        "Añadir al carrito – 29,99 €",
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == IN_STOCK
+
+def test_phrase_with_extra_text_is_out_of_stock():
+    assert is_in_stock(
+        "Agotado temporalmente",
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == OUT_OF_STOCK
+
+def test_longer_phrase_wins_over_phrase_inside_it():
+    # "Disponible" (in stock) is inside "No disponible" (out of stock)
+    assert is_in_stock(
+        "No disponible",
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == OUT_OF_STOCK
+
+def test_matching_ignores_case_and_whitespace():
+    assert is_in_stock(
+        "  AÑADIR\n   al carrito ",
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == IN_STOCK
+
+def test_part_of_a_word_does_not_match():
+    assert is_in_stock(
+        "Indisponible",
+        SPANISH_IN_STOCK,
+        ["Sold out"],
+    ) == UNKNOWN
+
+def test_signals_from_both_lists_return_unknown():
+    assert is_in_stock(
+        "Añadir al carrito (Agotado en tienda)",
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == UNKNOWN
+
+def test_extract_element_text_separates_nested_tags():
+    html = '<button class="buy-button">Añadir al carrito<span>29,99 €</span></button>'
+
+    assert extract_element_text(html, [".buy-button"]) == "Añadir al carrito 29,99 €"
+
+def test_detect_stock_from_html_button_with_price():
+    html = '<button class="buy-button">Añadir al carrito<span>29,99 €</span></button>'
+
+    assert detect_stock_from_html(
+        html,
+        [".buy-button"],
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    ) == IN_STOCK
