@@ -8,6 +8,9 @@ __pycache__/
 # Generated stock data
 data/stock_data.json
 
+# Log files
+logs/
+
 # Python build files
 build/
 dist/

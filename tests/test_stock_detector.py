@@ -1,4 +1,5 @@
 import json
+import logging
 
 from src.main import (
     check_product, 
@@ -13,6 +14,8 @@ from src.main import (
     fetch_page,
     normalize_text,
     contains_phrase,
+    setup_logging,
+    logger,
     DEFAULT_HEADERS,
     IN_STOCK,
     OUT_OF_STOCK, 
@@ -698,3 +701,74 @@ def test_detect_stock_from_html_button_with_price():
         SPANISH_IN_STOCK,
         SPANISH_OUT_OF_STOCK,
     ) == IN_STOCK
+
+# --- Logging (step 11) ---
+"""
+caplog is a pytest fixture that captures log messages during a test.
+Each captured message is a "record" with .levelno (logging.ERROR, ...) and .getMessage().
+"""
+
+def test_load_products_missing_file_logs_error(tmp_path, caplog):
+    load_products(tmp_path / "missing.json")
+
+    assert any(
+        record.levelno == logging.ERROR and "not found" in record.getMessage()
+        for record in caplog.records
+    )
+
+def test_load_stock_data_invalid_json_logs_error(tmp_path, caplog):
+    broken_file = tmp_path / "stock_data.json"
+    broken_file.write_text('{"Booster Box": ', encoding="utf-8")
+
+    load_stock_data(broken_file)
+
+    assert any(
+        record.levelno == logging.ERROR and "invalid JSON" in record.getMessage()
+        for record in caplog.records
+    )
+
+def test_load_stock_data_first_run_is_not_a_problem(tmp_path, caplog):
+    # A missing stock file is normal the first time, so nothing at WARNING or above
+    load_stock_data(tmp_path / "missing.json")
+
+    assert not any(record.levelno >= logging.WARNING for record in caplog.records)
+
+def test_save_stock_data_wrong_type_logs_error(tmp_path, caplog):
+    save_stock_data(tmp_path / "stock_data.json", ["not", "a", "dict"])
+
+    assert any(record.levelno == logging.ERROR for record in caplog.records)
+
+"""
+setup_logging changes the shared "stock_monitor" logger. This fixture undoes that
+after each test (the code after "yield" runs at the end), so other tests aren't affected.
+Closing the file handler also releases the log file, which Windows would otherwise keep locked.
+"""
+@pytest.fixture
+def clean_logger():
+    yield logger
+    for handler in logger.handlers[:]:
+        logger.removeHandler(handler)
+        handler.close()
+    logger.setLevel(logging.NOTSET)
+
+def test_setup_logging_writes_to_file(tmp_path, clean_logger):
+    log_path = tmp_path / "logs" / "stock_monitor.log"
+
+    setup_logging(log_path)
+    logger.info("Añadir al carrito - 29,99 €")
+    logger.debug("hidden detail")
+    for handler in logger.handlers:
+        handler.flush()
+
+    content = log_path.read_text(encoding="utf-8")
+    assert "INFO" in content
+    assert "Añadir al carrito - 29,99 €" in content # utf-8 keeps accents and €
+    assert "hidden detail" not in content # DEBUG is below the INFO level
+
+def test_setup_logging_twice_does_not_duplicate_handlers(tmp_path, clean_logger):
+    log_path = tmp_path / "stock_monitor.log"
+
+    setup_logging(log_path)
+    setup_logging(log_path)
+
+    assert len(logger.handlers) == 2 # one console + one file, not four
