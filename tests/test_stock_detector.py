@@ -1,19 +1,24 @@
 import json
 
 from src.main import (
-    detect_stock,
     check_product, 
     is_valid_product,
     load_products,
     has_restocked,
     load_stock_data,
     save_stock_data,
+    extract_element_text,
+    is_in_stock,
+    detect_stock_from_html,
+    fetch_page,
+    DEFAULT_HEADERS,
     IN_STOCK,
     OUT_OF_STOCK, 
     UNKNOWN,
 )
 from pathlib import Path
 import httpx
+import pytest
 
 """
 - (__file__) refers to the current Python file, test_stock_detector.py
@@ -29,41 +34,6 @@ def load_html(filename):
     file_path = FIXTURES_DIR / filename
     return file_path.read_text(encoding="utf-8")
 
-# Assert compara el resultado real con el esperado. Si no coinciden pytest muestra el fallo y donde ocurrió
-def test_product_is_in_stock():
-    html = '<p class ="stock in-stock">En stock</p>'  
-
-    assert detect_stock(html) == IN_STOCK
-
-def test_product_is_out_of_stock():
-    html = '<p class ="stock out-of-stock">Agotado</p>'
-
-    assert detect_stock(html) == OUT_OF_STOCK
-
-def test_stock_status_is_missing():
-    html = '<p class = "price"> 29.99 $</p>'
-
-    assert detect_stock(html) == UNKNOWN
-
-# Cuando encontramos un elemento con clase 'stock', pero no sabemos interpretar el estado.
-def test_stock_status_is_unrecognized():
-    html = '<p class="stock">Consultar Disponibilidad</p>'
-
-    assert detect_stock(html) == UNKNOWN
-
-def test_conflicting_classes_return_unknown():
-    html = '<p class="stock in-stock out-of-stock">Consultar</p>'
-
-    assert detect_stock(html) == UNKNOWN
-
-def test_conflicting_elements_return_unknown():
-    html = """
-    <p class="stock in-stock">En stock</p>
-    <p class="stock out-of-stock">Agotado</p>
-    """
-
-    assert detect_stock(html) == UNKNOWN
-
 def test_check_product_returns_stock_status(monkeypatch):
     html = '<p class="stock in-stock">En stock</p>'
 
@@ -72,7 +42,11 @@ def test_check_product_returns_stock_status(monkeypatch):
         lambda url: html,
     )
 
-    result = check_product("https://example.com")
+    url = "https://example.com"
+    in_stock_text = ["En stock"]
+    out_of_stock_text = ["Sold out"]
+
+    result = check_product(url, [".stock"], in_stock_text, out_of_stock_text)
 
     assert result == {
         "status": IN_STOCK,
@@ -88,15 +62,59 @@ def test_check_product_handles_http_failure(monkeypatch):
         fail_fetch,
     )
 
-    result = check_product("https://example.com")
+    url = "https://example.com"
+    in_stock_text = ["Available"]
+    out_of_stock_text = ["Sold out"]
+
+    result = check_product(url, [".stock"], in_stock_text, out_of_stock_text)
 
     assert result["status"] is None
     assert "Connection failed" in result["error"]
 
+def test_check_product_uses_fallback_selector(monkeypatch):
+    html = '<button class="buy-button">Add to cart</button>'
+
+    monkeypatch.setattr(
+        "src.main.fetch_page",
+        lambda url: html,
+    )
+
+    result = check_product(
+        "https://example.com",
+        [".wrong-selector", ".buy-button"],
+        ["Add to cart"],
+        ["Sold out"],
+    )
+
+    assert result == {
+        "status": IN_STOCK,
+        "error": None,
+    }
+
 def test_valid_product():
     product = {
         "name": "Booster Box",
-        "url": "https://example.com"
+        "url": "https://example.com",
+        "stock_selector": [
+            ".stock",
+            "button.btn.y",
+            "#add-to-cart"
+        ],
+        "in_stock_text": [
+            "Add to cart",
+            "Add to basket",
+            "Buy now",
+            "Añadir al carrito",
+            "Disponible"
+        ],
+        "out_of_stock_text": [
+            "Sold out",
+            "Out of stock",
+            "Currently unavailable",
+            "No disponible",
+            "Fuera de stock",
+            "Agotado"
+        ]
     }
 
     assert is_valid_product(product) is True
@@ -218,4 +236,392 @@ def test_save_stock_data_success(tmp_path):
 
     assert saved_data == stock_data
 
+def test_save_stock_data_creates_missing_folder(tmp_path):
+    data_path = tmp_path / "data" / "stock_data.json" # Data doesn't exist yet
+
+    assert save_stock_data(data_path, {"Booster Box": IN_STOCK}) is True
+    assert data_path.exists()
+
+def test_extract_element_text():
+    html = '<button class="buy-button">Add to cart</button>'
+
+    result = extract_element_text(html, [".buy-button"])
+
+    assert result == "Add to cart"
+
+def test_extract_element_missing_element():
+    html = '<div class="product">Pokemon Box</div>'
+
+    result = extract_element_text(html, [".buy-button"])
+
+    assert result is None
+
+def test_extract_element_text_empty_element():
+    html = '<button class="buy-button"></button>'
+
+    result = extract_element_text(html, [".buy-button"])
+
+    assert result == ""
+
+def test_extract_element_text_fallback_selector():
+    html = '<button class="buy-button">Add to cart</button>'
+
+    result = extract_element_text(html, [".wrong-selector", ".buy-button"])
+
+    assert result == "Add to cart"
+
+def test_is_in_stock():
+    assert is_in_stock(
+        "Add to cart",
+        ["Add to cart"],
+        ["Sold out"]
+        ) == IN_STOCK
+
+
+def test_is_out_of_stock():
+    assert is_in_stock(
+        "Sold out",
+        ["Add to cart"],
+        ["Sold out"]
+    ) == OUT_OF_STOCK
+
+
+def test_is_unknown_stock():
+    assert is_in_stock(
+        "Add to wishlist",
+        ["Add to cart"],
+        ["Sold out"]
+        ) == UNKNOWN
+
+
+def test_is_none_stock():
+    assert is_in_stock(
+        None,
+        ["Add to cart"],
+        ["Sold out"]
+        ) == UNKNOWN
+
+def test_detect_stock_from_html():
+    html = '<button class="buy-button">Add to cart</button>'
+
+    result = detect_stock_from_html(
+        html, 
+        [".buy-button"],
+        ["Add to cart"],
+        ["Sold out"]
+        )
+
+    assert result == IN_STOCK
+
+
+def test_detect_stock_from_html_missing_element():
+    html = '<div class="product">Pokemon Box</div>'
+
+    result = detect_stock_from_html(
+        html,
+        [".buy-button"],
+        ["Add to cart"],
+        ["Sold out"]
+        )
+
+    assert result == UNKNOWN
+
+def test_conflicting_stock_phrases():
+    result = is_in_stock(
+        "Available",
+        ["Available"],
+        ["Available"]
+    )
+
+    assert result == UNKNOWN
+
+def test_empty_stock_selectors():
+    product = {
+            "name": "Booster Box",
+            "url": "https://example.com",
+            "stock_selector": [],
+            "in_stock_text": [
+                "Add to cart",
+                "Add to basket",
+                "Buy now",
+                "Añadir al carrito",
+                "Disponible"
+            ],
+            "out_of_stock_text": [
+                "Sold out",
+                "Out of stock",
+                "Currently unavailable",
+                "No disponible",
+                "Fuera de stock",
+                "Agotado"
+            ]
+        }
+
+    assert is_valid_product(product) is False
+
+def test_invalid_stock_selector_type():
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    "button.btn.y", 
+                    123,
+                    ".buy-button"
+                ],
+                "in_stock_text": [
+                    "Add to cart",
+                    "Add to basket",
+                    "Buy now",
+                    "Añadir al carrito",
+                    "Disponible"
+                ],
+                "out_of_stock_text": [
+                    "Sold out",
+                    "Out of stock",
+                    "Currently unavailable",
+                    "No disponible",
+                    "Fuera de stock",
+                    "Agotado"
+                ]
+            }
     
+    assert is_valid_product(product) is False
+
+def test_empty_string_stock_selector():
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    "button.btn.y", 
+                    "   ",
+                    ".buy-button"
+                ],
+                "in_stock_text": [
+                    "Add to cart",
+                    "Add to basket",
+                    "Buy now",
+                    "Añadir al carrito",
+                    "Disponible"
+                ],
+                "out_of_stock_text": [
+                    "Sold out",
+                    "Out of stock",
+                    "Currently unavailable",
+                    "No disponible",
+                    "Fuera de stock",
+                    "Agotado"
+                ]
+            }
+    
+    assert is_valid_product(product) is False
+
+def test_empty_in_stock_text():
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    ".stock",
+                    "button.btn.y",
+                    "#add-to-cart"
+                ],
+                "in_stock_text": [],
+                "out_of_stock_text": [
+                    "Sold out",
+                    "Out of stock",
+                    "Currently unavailable",
+                    "No disponible",
+                    "Fuera de stock",
+                    "Agotado"
+                ]    
+            }
+
+    assert is_valid_product(product) is False
+
+def test_empty_out_of_stock_text(): 
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    ".stock",
+                    "button.btn.y",
+                    "#add-to-cart"
+                    ],
+                "in_stock_text": [
+                    "Add to cart",
+                    "Add to basket",
+                    "Buy now",
+                    "Añadir al carrito",
+                    "Disponible"
+                ],
+                "out_of_stock_text": []
+            }
+
+    assert is_valid_product(product) is False
+
+def test_invalid_in_stock_text():
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    ".stock",
+                    "button.btn.y",
+                    "#add-to-cart"
+                ],
+                "in_stock_text": [
+                    "Add to cart",
+                    123,
+                    "Buy now",
+                    "Añadir al carrito",
+                    "Disponible"
+                ],
+                "out_of_stock_text": [
+                    "Sold out",
+                    "Out of stock",
+                    "Currently unavailable",
+                    "No disponible",
+                    "Fuera de stock",
+                    "Agotado"
+                ]
+            }
+
+    assert is_valid_product(product) is False
+
+def test_invalid_out_of_stock_text():
+    product = {
+                "name": "Booster Box",
+                "url": "https://example.com",
+                "stock_selector": [
+                    ".stock",
+                    "button.btn.y",
+                    "#add-to-cart"
+                ],
+                "in_stock_text": [
+                    "Add to cart",
+                    "Add to basket",
+                    "Buy now",
+                    "Añadir al carrito",
+                    "Disponible"
+                ],
+                "out_of_stock_text": [
+                    "Sold out",
+                    123,
+                    "Currently unavailable",
+                    "No disponible",
+                    "Fuera de stock",
+                    "Agotado"
+                ]
+            }
+
+    assert is_valid_product(product) is False
+
+def test_empty_string_in_stock_text():
+    product = {
+            "name": "Booster Box",
+            "url": "https://example.com",
+            "stock_selector": [
+                ".stock",
+                "button.btn.y",
+                "#add-to-cart"
+            ],
+            "in_stock_text": [
+                "Add to cart",
+                "   ",
+                "Buy now",
+                "Añadir al carrito",
+                "Disponible"
+            ],
+            "out_of_stock_text": [
+                "Sold out",
+                "Out of stock",
+                "Currently unavailable",
+                "No disponible",
+                "Fuera de stock",
+                "Agotado"
+            ]
+        }
+    assert is_valid_product(product) is False
+
+def test_empty_string_out_of_stock_text():
+    product = {
+            "name": "Booster Box",
+            "url": "https://example.com",
+            "stock_selector": [
+                ".stock",
+                "button.btn.y",
+                "#add-to-cart"
+            ],
+            "in_stock_text": [
+                "Add to cart",
+                "Add to basket",
+                "Buy now",
+                "Añadir al carrito",
+                "Disponible"
+            ],
+            "out_of_stock_text": [
+                "Sold out",
+                "  ",
+                "Currently unavailable",
+                "No disponible",
+                "Fuera de stock",
+                "Agotado"
+            ]
+        }
+
+    assert is_valid_product(product) is False
+
+"""
+fetch_page tests: instead of going to the internet, we replace httpx.get with a fake
+function. The fake remembers the arguments it was called with (so we can check the
+headers and options we send) and returns a ready-made httpx.Response.
+A Response needs a Request attached, otherwise raise_for_status() can't build its error.
+"""
+def make_fake_get(status_code, text, calls):
+    def fake_get(url, **kwargs):
+        calls.append({"url": url, **kwargs})
+        return httpx.Response(
+            status_code,
+            text=text,
+            request=httpx.Request("GET", url),
+        )
+    return fake_get
+
+def test_fetch_page_sends_browser_headers(monkeypatch):
+    calls = []
+    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, "<html></html>", calls))
+
+    fetch_page("https://example.com")
+
+    sent_headers = calls[0]["headers"]
+    assert sent_headers == DEFAULT_HEADERS
+    assert "python-httpx" not in sent_headers["User-Agent"]
+    assert sent_headers["User-Agent"].startswith("Mozilla/5.0")
+
+def test_fetch_page_follows_redirects_and_uses_timeout(monkeypatch):
+    calls = []
+    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, "<html></html>", calls))
+
+    fetch_page("https://example.com")
+
+    assert calls[0]["follow_redirects"] is True
+    assert calls[0]["timeout"] == 10
+
+def test_fetch_page_returns_html(monkeypatch):
+    html = '<button class="buy-button">Add to cart</button>'
+    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, html, []))
+
+    assert fetch_page("https://example.com") == html
+
+def test_fetch_page_raises_on_blocked_request(monkeypatch):
+    monkeypatch.setattr("src.main.httpx.get", make_fake_get(403, "Forbidden", []))
+
+    with pytest.raises(httpx.HTTPStatusError):
+        fetch_page("https://example.com")
+
+def test_check_product_reports_blocked_request(monkeypatch):
+    # End to end: a 403 from the shop becomes an error result, not a crash
+    monkeypatch.setattr("src.main.httpx.get", make_fake_get(403, "Forbidden", []))
+
+    result = check_product("https://example.com", [".buy-button"], ["Add to cart"], ["Sold out"])
+
+    assert result["status"] is None
+    assert "403" in result["error"]

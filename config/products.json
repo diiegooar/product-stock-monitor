@@ -1,11 +1,27 @@
 
 [
-    {
-        "name": "Test Product A",
-        "url": "https://example.com"
-    },
-    {
-        "name": "Test Product B",
-        "url": "https://example.org"
+     {
+        "name": "Pokemon Box",
+        "url": "https://example.com",
+        "stock_selector": [
+            ".buy-button",
+            "button.btn.y",
+            "#add-to-cart"
+        ],
+        "in_stock_text": [
+            "Add to cart",
+            "Add to basket",
+            "Buy now",
+            "Añadir al carrito",
+            "Disponible"
+        ],
+        "out_of_stock_text": [
+            "Sold out",
+            "Out of stock",
+            "Currently unavailable",
+            "No disponible",
+            "Fuera de stock",
+            "Agotado"
+        ]
     }
 ]

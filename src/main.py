@@ -8,12 +8,70 @@ IN_STOCK = "IN_STOCK"
 OUT_OF_STOCK = "OUT_OF_STOCK"
 UNKNOWN = "UNKNOWN"
 
+# HTTP headers sent with every request so the shop sees a normal browser, not a script.
+# - User-Agent: identifies the "browser". httpx's default ("python-httpx/x.y") is often blocked.
+# - Accept: says we want an HTML page.
+# - Accept-Language: asks for Spanish first, so shops show "Añadir al carrito" / "Agotado"
+#   consistently and our in_stock_text / out_of_stock_text phrases keep matching.
+DEFAULT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/143.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "es-ES,es;q=0.9,en;q=0.8",
+}
+
+def extract_element_text(html, selectors):
+    soup = BeautifulSoup(html, "html.parser")
+
+    for selector in selectors:
+        found_element = soup.select_one(selector)
+        if not found_element:
+            continue
+        return found_element.get_text(strip=True)
+
+    return None
+
+def is_in_stock(button_text, in_stock_text, out_of_stock_text):
+    if button_text is None:
+        return UNKNOWN
+
+    button_text = button_text.strip().lower()
+
+    normalized_in_stock_text = [
+        phrase.strip().lower()
+        for phrase in in_stock_text
+        ]
+
+    normalized_out_of_stock_text = [
+        phrase.strip().lower()
+        for phrase in out_of_stock_text
+    ]
+
+    if button_text in normalized_in_stock_text and button_text in normalized_out_of_stock_text:
+        return UNKNOWN
+    if button_text in normalized_in_stock_text:
+        return IN_STOCK
+    elif button_text in normalized_out_of_stock_text:
+        return OUT_OF_STOCK
+    else:
+        return UNKNOWN
+
+
+def detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text):
+    extracted_element_text = extract_element_text(html, selectors)
+
+    return is_in_stock(extracted_element_text, in_stock_text, out_of_stock_text)
+
 def save_stock_data(data_path, stock_data):
     if not isinstance(stock_data, dict):
         print("Error: stock_data.json must contain a dictionary")
         return False
     
     try:
+        data_path.parent.mkdir(parents=True, exist_ok=True) # exist_ok=True means don't fail if the folder is already there
         with open(data_path, 'w', encoding='utf-8') as file:
             json.dump(stock_data, file, indent=4)
             return True
@@ -21,7 +79,6 @@ def save_stock_data(data_path, stock_data):
     except OSError as error:
         print(f"Error: saving stock data: {error}")
         return False
-
 
 def load_stock_data(data_path):
     try:
@@ -34,13 +91,10 @@ def load_stock_data(data_path):
         return stock_data
             
     except FileNotFoundError:
-        print("File couldn't be found")
         return {}
     except json.JSONDecodeError:
-        print("Error: products.json contains invalid JSON")
+        print("Error: stock_data.json contains invalid JSON")
         return None
-
-
 
 def has_restocked(previous_status, current_status):
     return previous_status == OUT_OF_STOCK and current_status == IN_STOCK
@@ -52,17 +106,46 @@ def is_valid_product(product):
         
     name = product.get("name")
     url = product.get("url")
+    stock_selector = product.get("stock_selector")
+    in_stock_text = product.get("in_stock_text")
+    out_of_stock_text = product.get("out_of_stock_text")
 
-    if not (isinstance(name,str) and name.strip() != ""):
+    if not (isinstance(name, str) and name.strip() != ""):
         return False
 
     if not (isinstance(url, str) and url.strip() != ""):
         return False
 
+    if not (isinstance(stock_selector, list) and len(stock_selector) > 0):
+        return False
+
+    if not (isinstance(in_stock_text, list) and len(in_stock_text) > 0):
+        return False
+
+    if not (isinstance(out_of_stock_text, list) and len(out_of_stock_text) > 0):
+        return False
+
+    if not all(
+        isinstance(selector, str) and selector.strip() != "" 
+        for selector in stock_selector
+    ):
+        return False
+
+    if not all(
+        isinstance(stock_text, str) and stock_text.strip() != "" 
+        for stock_text in in_stock_text
+    ):
+        return False
+
+    if not all(
+        isinstance(out_stock_text, str) and out_stock_text.strip() != "" 
+        for out_stock_text in out_of_stock_text
+    ):
+        return False
+
     return True
 
-
-def check_product(url):
+def check_product(url, selectors, in_stock_text, out_of_stock_text):
     try:
         html = fetch_page(url)
     except httpx.HTTPError as error:
@@ -72,56 +155,33 @@ def check_product(url):
         }
 
     return {
-        "status": detect_stock(html),
+        "status": detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text),
         "error": None,
     }
 
 """ 
 - url is the webpage address we want to retrieve 
 - httpx.get() sends an HTTP GET request
-- raise_for_status() raises an HTTP error if the server returns an unsucccessful status
-- return resonse.text gives the downloaded HTML back to the caller
+- headers=DEFAULT_HEADERS makes the request look like it comes from a normal browser
+- follow_redirects=True: httpx does NOT follow redirects by default (unlike requests),
+  so without it a 301/302 redirect would be treated as a failure
+- raise_for_status() raises an HTTP error if the server returns an unsuccessful status
+- return response.text gives the downloaded HTML back to the caller
 """
 def fetch_page(url):
-    response = httpx.get(url, timeout=10)
+    response = httpx.get(
+        url,
+        headers=DEFAULT_HEADERS,
+        timeout=10,
+        follow_redirects=True,
+    )
     response.raise_for_status()
     return response.text
-
-def detect_stock(html):
-    soup = BeautifulSoup(html, "html.parser") # Interpreta esa cadena como HTML y Crea una estructura que Python puede recorrer
-
-    stock_element = soup.select(".stock")
-
-    if not stock_element: # Evitamos asumir que el producto está agotado
-        return UNKNOWN
-
-    detected_status = set()
-
-    for element in stock_element: 
-        classes = element.get("class", [])
-
-        has_in_stock = "in-stock" in classes
-        has_out_of_stock = "out-of-stock" in classes
-
-        if has_in_stock and has_out_of_stock: # Conflicting signals in the same element
-            return UNKNOWN
-        if has_in_stock:
-            detected_status.add(IN_STOCK)
-        if has_out_of_stock:
-            detected_status.add(OUT_OF_STOCK)
-
-    # Not recognizable signal, or conflicting signals across elements
-    if len(detected_status) != 1:
-        return UNKNOWN
-
-    return detected_status.pop()
-
-
 
 # This function reads the JSON file and converts it into Python data. The result is a list of dictionaries
 def load_products(config_path):
     try:
-        with open(config_path, "r", encoding=" utf-8") as file: # This statement opens the file and automatically closes it when the block finishes
+        with open(config_path, "r", encoding="utf-8") as file: # This statement opens the file and automatically closes it when the block finishes
             products = json.load(file) # Parses the JSON content into Python objects
             if not isinstance(products, list):
                 print("Error: products.json must contain a list")
@@ -161,26 +221,24 @@ def main():
         
         name = product["name"]
         url = product["url"]
+        selectors = product["stock_selector"]
+
+        in_stock_text = product["in_stock_text"]
+        out_of_stock_text = product["out_of_stock_text"]
 
         previous_status = stock_data.get(name)
 
         print(f"\nChecking: {name}")
         print(f"URL: {url}")
 
-        result = check_product(url)
-
-        current_status = result["status"]
-
-        if result["error"] is not None:
-            print(f"Check failed: {result['error']}")
-        else:
-            print(f"Availability: {result['status']}")
-
+        result = check_product(url, selectors, in_stock_text, out_of_stock_text)
 
         if result["error"] is None:
             current_status = result["status"]
 
-            if has_restocked(previous_status, current_status) is True:
+            print(f"Availability: {current_status}")
+
+            if has_restocked(previous_status, current_status):
                 print(f"RESTOCKED: {name}")
             if current_status in (IN_STOCK, OUT_OF_STOCK):
                 stock_data[name] = current_status
@@ -196,65 +254,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
-
-
-
-"""
-html = """
-"""
-<html>
-    <head>
-        <title>Pokemon 30th Anniversary Box</title>
-    </head>
-    <body>
-        <h1>Pokemon 30th Anniversary Box</h1>
-
-        <div id="product">
-            <p class="price">29.99 €</p>
-            <p class="stock in-stock">Agotado</p>
-            <button id="buy-button">Añadir al carrito</button>
-        </div>
-    </body>
-</html>
-"""
-"""
-
-
-
-# .text extrae el texto de una etiqueta, sin incluir sus etiquetas HTML
-print(soup.title.text)
-print(soup.h1.text)
-print(soup.select_one(".price").text) # Encuentra el primer elemento cuya clase CSS es "price". El (.) indica que buscamos una clase
-print(soup.select_one(".stock").text)
-
-
-"""
-"""
-import httpx
-
-def main():
-
-    url = "https://www.carrefour.es/pokemon-caja-lote-6-sobres-30th-aniversario-juego-de-mesa-6-anos-unboxing/VC4A-34530762/p"
-
-    try:
-
-        response = httpx.get(url, timeout=10) # Solicita el contenido de la dirección web mediante HTTP Get
-
-        print(f"Status Code: {response.status_code}") # Indica como ha respondido el servido 
-        print(f"Successful response: {response.is_success}") # Indica si es una respuesta satisfactoria
-        print(f"Content Type {response.headers.get('content-type')}") # Contiene metadatos 
-        print(f"Response URL: {response.url}") # Devuelve la URL final ya que puede ser que la pagina redireccione en una URL diferente a la inicial
-        print(f"Response type: {type(response.text)}") # Devuelve el tipo de que es 
-
-        response.raise_for_status()
-
-        print("\nFirst 500 characters of HTML:")
-        print(response.text[:500]) # Contiene el cuerpo de la respuesta
-
-    except httpx.HTTPError as error: 
-        print(f"HTTP request failed: {error}")
-
-"""
