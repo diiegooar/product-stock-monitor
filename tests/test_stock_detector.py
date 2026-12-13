@@ -20,6 +20,14 @@ from src.main import (
     load_env_file,
     build_restock_message,
     send_discord_notification,
+    run_check,
+    run_watch,
+    find_matching_phrases,
+    inspect_html,
+    format_inspection,
+    run_inspect,
+    parse_args,
+    DEFAULT_INTERVAL_MINUTES,
     DEFAULT_HEADERS,
     IN_STOCK,
     OUT_OF_STOCK, 
@@ -858,3 +866,229 @@ def test_load_env_file_does_not_replace_existing_values(tmp_path, monkeypatch):
 
 def test_load_env_file_missing_file_is_fine(tmp_path):
     load_env_file(tmp_path / "no_such_file.env") # must not raise an error
+
+# --- Watch mode and options (step 10) ---
+
+def test_run_watch_repeats_and_waits_between_rounds():
+    checks = []
+    waits = []
+
+    run_watch(
+        lambda: checks.append("checked"), # pretend check: just writes down that it ran
+        interval_seconds=600,
+        sleep=waits.append,               # pretend sleep: writes down the seconds, no real waiting
+        max_rounds=3,
+    )
+
+    assert len(checks) == 3
+    assert waits == [600, 600] # waits BETWEEN rounds: 3 checks -> 2 waits
+
+def test_run_watch_keeps_going_after_an_error(caplog):
+    checks = []
+
+    def check_that_fails_first_time():
+        checks.append("checked")
+        if len(checks) == 1:
+            raise RuntimeError("strange page")
+
+    run_watch(check_that_fails_first_time, 600, sleep=lambda seconds: None, max_rounds=2)
+
+    assert len(checks) == 2 # the second round still happened
+    assert "strange page" in caplog.text # and the error was logged
+
+def test_parse_args_defaults():
+    args = parse_args([]) # as if you typed only "python src/main.py"
+
+    assert args.watch is False
+    assert args.interval == DEFAULT_INTERVAL_MINUTES
+    assert args.test_notification is False
+
+def test_parse_args_watch_with_interval():
+    args = parse_args(["--watch", "--interval", "15"])
+
+    assert args.watch is True
+    assert args.interval == 15 # turned from the text "15" into the number 15
+
+def test_parse_args_rejects_too_small_interval():
+    # argparse shows an error message and stops the program with SystemExit
+    with pytest.raises(SystemExit):
+        parse_args(["--watch", "--interval", "1"])
+
+def test_parse_args_rejects_non_number_interval():
+    with pytest.raises(SystemExit):
+        parse_args(["--interval", "ten"])
+
+"""
+The next tests run one complete round (run_check) with real files in a temporary
+folder. Only the internet parts are fake: the shop page and the Discord message.
+"""
+def write_test_setup(tmp_path, previous_status):
+    config_path = tmp_path / "products.json"
+    config_path.write_text(json.dumps([{
+        "name": "Pokemon Box",
+        "url": "https://shop.example/box",
+        "stock_selector": [".buy-button"],
+        "in_stock_text": ["Añadir al carrito"],
+        "out_of_stock_text": ["Agotado"],
+    }]), encoding="utf-8")
+
+    data_path = tmp_path / "stock_data.json"
+    data_path.write_text(json.dumps({"Pokemon Box": previous_status}), encoding="utf-8")
+
+    return config_path, data_path
+
+def test_run_check_sends_notification_on_restock(tmp_path, monkeypatch):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    monkeypatch.setattr(
+        "src.main.fetch_page",
+        lambda url: '<button class="buy-button">Añadir al carrito</button>',
+    )
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    run_check(config_path, data_path, FAKE_WEBHOOK)
+
+    assert len(sent) == 1
+    assert "Pokemon Box" in sent[0]
+    saved = json.loads(data_path.read_text(encoding="utf-8"))
+    assert saved == {"Pokemon Box": IN_STOCK} # the new status was remembered
+
+def test_run_check_no_notification_when_still_out_of_stock(tmp_path, monkeypatch):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    monkeypatch.setattr(
+        "src.main.fetch_page",
+        lambda url: '<button class="buy-button">Agotado</button>',
+    )
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    run_check(config_path, data_path, FAKE_WEBHOOK)
+
+    assert sent == []
+
+def test_run_check_without_webhook_does_not_send(tmp_path, monkeypatch):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    monkeypatch.setattr(
+        "src.main.fetch_page",
+        lambda url: '<button class="buy-button">Añadir al carrito</button>',
+    )
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    run_check(config_path, data_path, "") # "" = no webhook configured
+
+    assert sent == []
+
+# --- Inspect command (feature A) ---
+
+BUTTON_WITH_PRICE = '<button class="buy-button">Añadir al carrito<span>29,99 €</span></button>'
+
+def test_find_matching_phrases_returns_both_lists():
+    in_matches, out_matches = find_matching_phrases(
+        "No disponible", SPANISH_IN_STOCK, SPANISH_OUT_OF_STOCK
+    )
+
+    assert in_matches == set() # "disponible" was dropped: it's part of "no disponible"
+    assert out_matches == {"no disponible"}
+
+def test_invalid_selector_is_skipped_not_a_crash(caplog):
+    html = '<button class="buy-button">Comprar</button>'
+
+    # "button[" is a typo (not valid CSS); the next selector must still be tried
+    assert extract_element_text(html, ["button[", ".buy-button"]) == "Comprar"
+    assert "Invalid CSS selector" in caplog.text
+
+def test_inspect_html_reports_every_selector():
+    report = inspect_html(
+        BUTTON_WITH_PRICE,
+        [".missing", ".buy-button", "button["],
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    )
+
+    assert [item["result"] for item in report["selectors"]] == ["not found", "found", "invalid"]
+    assert report["used_text"] == "Añadir al carrito 29,99 €"
+    assert report["in_matches"] == {"añadir al carrito"}
+    assert report["out_matches"] == set()
+    assert report["status"] == IN_STOCK
+
+def test_inspect_html_nothing_found():
+    report = inspect_html("<p>Hello</p>", [".buy-button"], SPANISH_IN_STOCK, SPANISH_OUT_OF_STOCK)
+
+    assert report["used_text"] is None
+    assert report["status"] == UNKNOWN
+
+def test_format_inspection_marks_used_selector():
+    report = inspect_html(
+        BUTTON_WITH_PRICE, [".missing", ".buy-button"], SPANISH_IN_STOCK, SPANISH_OUT_OF_STOCK
+    )
+
+    text = format_inspection("Pokemon Box", "https://shop.example/box", report)
+
+    assert "=== Pokemon Box ===" in text
+    assert '"Añadir al carrito 29,99 €"   <- used' in text
+    assert '".missing" -> not found' in text
+    assert "Result: IN_STOCK" in text
+    assert "Hint" not in text # everything is fine, so no hint
+
+def test_format_inspection_hint_when_nothing_found():
+    report = inspect_html("<p>Hello</p>", [".buy-button"], SPANISH_IN_STOCK, SPANISH_OUT_OF_STOCK)
+
+    text = format_inspection("Pokemon Box", "https://shop.example/box", report)
+
+    assert "Hint: no selector found anything" in text
+
+def test_format_inspection_hint_when_text_not_in_lists():
+    report = inspect_html(
+        '<button class="buy-button">Reservar</button>',
+        [".buy-button"],
+        SPANISH_IN_STOCK,
+        SPANISH_OUT_OF_STOCK,
+    )
+
+    text = format_inspection("Pokemon Box", "https://shop.example/box", report)
+
+    assert "Result: UNKNOWN" in text
+    assert "none of your phrases matched" in text
+
+def test_run_inspect_prints_report_and_changes_nothing(tmp_path, monkeypatch, capsys):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    monkeypatch.setattr("src.main.fetch_page", lambda url: BUTTON_WITH_PRICE)
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    run_inspect(config_path)
+
+    # capsys.readouterr().out is everything print() wrote during the test
+    printed = capsys.readouterr().out
+    assert "=== Pokemon Box ===" in printed
+    assert "Result: IN_STOCK" in printed
+    # It only looks: no message sent and the saved status is untouched
+    assert sent == []
+    assert json.loads(data_path.read_text(encoding="utf-8")) == {"Pokemon Box": OUT_OF_STOCK}
+
+def test_run_inspect_reports_download_failure(tmp_path, monkeypatch, capsys):
+    config_path, _ = write_test_setup(tmp_path, OUT_OF_STOCK) # "_" = a value we don't need
+
+    def fail_fetch(url):
+        raise httpx.ConnectError("No internet")
+    monkeypatch.setattr("src.main.fetch_page", fail_fetch)
+
+    run_inspect(config_path)
+
+    assert "Could not download the page" in capsys.readouterr().out
+
+def test_parse_args_inspect():
+    assert parse_args(["--inspect"]).inspect is True

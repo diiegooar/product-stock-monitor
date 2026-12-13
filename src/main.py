@@ -1,17 +1,24 @@
+import argparse
 import json
 import logging
 import os
 import re
-import sys
+import time
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from bs4 import BeautifulSoup
 import httpx
+from soupsieve import SelectorSyntaxError # the error raised for an invalid CSS selector
 
 IN_STOCK = "IN_STOCK"
 OUT_OF_STOCK = "OUT_OF_STOCK"
 UNKNOWN = "UNKNOWN"
+
+# How often watch mode checks the shops, in minutes. The minimum protects the shops
+# (and you) from too many requests: a restock is rarely missed by waiting a few minutes.
+DEFAULT_INTERVAL_MINUTES = 10
+MIN_INTERVAL_MINUTES = 2
 
 # One logger for the whole app. We use a fixed name instead of __name__ because
 # __name__ is "__main__" when you run "python src/main.py" but "src.main" in the tests.
@@ -70,7 +77,13 @@ def extract_element_text(html, selectors):
     soup = BeautifulSoup(html, "html.parser")
 
     for selector in selectors:
-        found_element = soup.select_one(selector)
+        try:
+            found_element = soup.select_one(selector)
+        except SelectorSyntaxError:
+            # A typo in the selector (e.g. "button[" or "##add") is not valid CSS.
+            # Instead of crashing, we warn and try the next selector in the list.
+            logger.warning("Invalid CSS selector %r in products.json. Skipping it", selector)
+            continue
         if not found_element:
             continue
         # " " is the separator between the texts of nested tags. Without it,
@@ -100,10 +113,12 @@ def contains_phrase(text, phrase):
     pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
     return re.search(pattern, text) is not None
 
-def is_in_stock(button_text, in_stock_text, out_of_stock_text):
-    if button_text is None:
-        return UNKNOWN
-
+def find_matching_phrases(button_text, in_stock_text, out_of_stock_text):
+    """
+    Returns two sets: the in-stock phrases and the out-of-stock phrases found in button_text.
+    (A set is like a list, but without duplicates and without a fixed order.)
+    is_in_stock uses this to decide, and --inspect uses it to SHOW you what matched.
+    """
     text = normalize_text(button_text)
 
     # Which phrases of each list appear inside the button text?
@@ -132,6 +147,15 @@ def is_in_stock(button_text, in_stock_text, out_of_stock_text):
     in_matches = {phrase for phrase in in_matches if not is_part_of_longer_match(phrase)}
     out_matches = {phrase for phrase in out_matches if not is_part_of_longer_match(phrase)}
 
+    return in_matches, out_matches # a function can return two values at once
+
+def is_in_stock(button_text, in_stock_text, out_of_stock_text):
+    if button_text is None:
+        return UNKNOWN
+
+    # The two values returned are stored in two variables, in the same order
+    in_matches, out_matches = find_matching_phrases(button_text, in_stock_text, out_of_stock_text)
+
     # Signals from both lists (or the same phrase in both) -> we can't be sure
     if in_matches and out_matches:
         return UNKNOWN
@@ -146,6 +170,127 @@ def detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text):
     extracted_element_text = extract_element_text(html, selectors)
 
     return is_in_stock(extracted_element_text, in_stock_text, out_of_stock_text)
+
+def inspect_html(html, selectors, in_stock_text, out_of_stock_text):
+    """
+    Collects everything the monitor "sees" on a page, to help you fix a product's settings.
+    Returns a dictionary (named values) with:
+    - "selectors": for EACH selector, whether it was found, not found or invalid, and its text
+    - "used_text": the text the real check uses (from the first selector that found something)
+    - "in_matches" / "out_matches": which of your phrases matched that text
+    - "status": the final answer (IN_STOCK, OUT_OF_STOCK or UNKNOWN)
+    """
+    soup = BeautifulSoup(html, "html.parser")
+
+    selector_results = []
+    for selector in selectors:
+        try:
+            element = soup.select_one(selector)
+        except SelectorSyntaxError:
+            selector_results.append({"selector": selector, "result": "invalid", "text": None})
+            continue
+
+        if element is None:
+            selector_results.append({"selector": selector, "result": "not found", "text": None})
+        else:
+            selector_results.append({
+                "selector": selector,
+                "result": "found",
+                "text": element.get_text(" ", strip=True),
+            })
+
+    # We call the SAME functions the real check uses, so this report can never
+    # disagree with what the monitor actually decides
+    used_text = extract_element_text(html, selectors)
+    if used_text is None:
+        in_matches, out_matches = set(), set()
+    else:
+        in_matches, out_matches = find_matching_phrases(used_text, in_stock_text, out_of_stock_text)
+
+    return {
+        "selectors": selector_results,
+        "used_text": used_text,
+        "in_matches": in_matches,
+        "out_matches": out_matches,
+        "status": is_in_stock(used_text, in_stock_text, out_of_stock_text),
+    }
+
+def format_inspection(name, url, report):
+    """
+    Turns the report from inspect_html into readable lines of text, with a hint
+    when something looks wrong. Returns one text with line breaks ("\\n") in it.
+    """
+    lines = [f"=== {name} ===", f"URL: {url}", "Selectors (tried in order, the first one found is used):"]
+
+    used_marked = False
+    for number, item in enumerate(report["selectors"], start=1):
+        if item["result"] == "found":
+            text = item["text"]
+            if len(text) > 80: # very long texts are shortened so the report stays readable
+                text = text[:77] + "..."
+            line = f'  {number}. "{item["selector"]}" -> found: "{text}"'
+            if not used_marked:
+                line += "   <- used"
+                used_marked = True
+        elif item["result"] == "invalid":
+            line = f'  {number}. "{item["selector"]}" -> INVALID selector (typo?)'
+        else:
+            line = f'  {number}. "{item["selector"]}" -> not found'
+        lines.append(line)
+
+    # sorted() puts the phrases in alphabetical order; ", ".join() writes them in one line
+    lines.append("Matched in-stock phrases: " + (", ".join(sorted(report["in_matches"])) or "(none)"))
+    lines.append("Matched out-of-stock phrases: " + (", ".join(sorted(report["out_matches"])) or "(none)"))
+    lines.append(f"Result: {report['status']}")
+
+    # Hints for the three usual problems
+    if report["used_text"] is None:
+        lines.append(
+            "Hint: no selector found anything. Right-click the button > Inspect to check the "
+            "selector, and press Ctrl+U to see if the button is in the raw page at all "
+            "(if not, the shop adds it with JavaScript and the monitor can't see it)."
+        )
+    elif report["in_matches"] and report["out_matches"]:
+        lines.append("Hint: phrases from BOTH lists matched, so the monitor can't decide.")
+    elif report["status"] == UNKNOWN:
+        lines.append(
+            "Hint: the button was found, but none of your phrases matched its text. "
+            "Add part of the text above to in_stock_text or out_of_stock_text."
+        )
+
+    return "\n".join(lines) # glue the lines together, one per row
+
+def run_inspect(config_path):
+    """
+    The --inspect command: downloads each product page once and prints a report.
+    It only LOOKS: it doesn't save statuses and never sends Discord messages.
+
+    We use print() here instead of logger: this report is meant for you to read right now,
+    while the log is a history of what the monitor did.
+    """
+    products = load_products(config_path)
+    if products is None:
+        return
+
+    for position, product in enumerate(products, start=1):
+        print() # an empty line between products
+        if not is_valid_product(product):
+            print(f"=== Product #{position} ===\nInvalid product in products.json (missing or empty field)")
+            continue
+
+        try:
+            html = fetch_page(product["url"])
+        except httpx.HTTPError as error:
+            print(f"=== {product['name']} ===\nURL: {product['url']}\nCould not download the page: {error}")
+            continue
+
+        report = inspect_html(
+            html,
+            product["stock_selector"],
+            product["in_stock_text"],
+            product["out_of_stock_text"],
+        )
+        print(format_inspection(product["name"], product["url"], report))
 
 def save_stock_data(data_path, stock_data):
     if not isinstance(stock_data, dict):
@@ -344,45 +489,27 @@ def load_products(config_path):
         logger.error("%s contains invalid JSON: %s", config_path, error)
         return None
     
-def main():
-    project_root = Path(__file__).resolve().parent.parent # It locates the project's root directory based on where main.py lives. .resolve() turns path into its absolute resolved form
+def run_check(config_path, data_path, webhook_url):
+    """
+    ONE round of checking: read the product list, check every product once,
+    send alerts for restocks and save the results. In watch mode this function
+    is simply called again and again.
 
-    # Configure logging first, so everything after this point is recorded
-    setup_logging(project_root / "logs" / "stock_monitor.log")
-
-    # Read the secret Discord link from the .env file in the project folder
-    load_env_file(project_root / ".env")
-    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip() # "" if it isn't set
-    if not webhook_url:
-        logger.warning("DISCORD_WEBHOOK_URL is not set: restocks will only appear in the log")
-
-    # sys.argv is the list of words typed after "python": ["src/main.py", "--test-notification"]
-    # This lets you check your Discord setup without waiting for a real restock
-    if "--test-notification" in sys.argv[1:]:
-        if webhook_url and send_discord_notification(
-            webhook_url, "✅ Test message from Stock monitor: notifications work!"
-        ):
-            logger.info("Test notification sent. Check your Discord channel")
-        else:
-            logger.error("Test notification was not sent")
-        return
-
+    The files are read again in every round, so you can edit products.json
+    while the monitor is running and the next round will use your changes.
+    """
     logger.info("Stock check started")
-
-    config_path = project_root / "config" / "products.json"
 
     products = load_products(config_path)
 
     if products is None:
-        logger.error("Stopping: could not load products")
+        logger.error("Skipping this check: could not load products")
         return
-
-    data_path = project_root / "data" / "stock_data.json"
 
     stock_data = load_stock_data(data_path) # If you load the data after the loop, you won't have the previous statuses available when checking each product. So we load the data before
 
     if stock_data is None:
-        logger.error("Stopping: could not load stock data")
+        logger.error("Skipping this check: could not load stock data")
         return
 
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
@@ -424,6 +551,137 @@ def main():
         logger.debug("Stock data saved to %s", data_path)
 
     logger.info("Stock check finished")
+
+def run_watch(check_once, interval_seconds, sleep=time.sleep, max_rounds=None):
+    """
+    Repeats check_once() forever, waiting interval_seconds between rounds.
+
+    - check_once is a function we receive and call. main() passes one that runs run_check.
+    - sleep=time.sleep: time.sleep(600) pauses the program for 600 seconds. We receive it
+      as a parameter so tests can pass a fake sleep that returns instantly instead of
+      really waiting 10 minutes. Normal use never passes it, so the real one is used.
+    - max_rounds: only for tests, to stop after a few rounds. None means "never stop".
+    """
+    rounds = 0
+    while True: # "while True" repeats forever, until something inside stops it
+        try:
+            check_once()
+        except Exception:
+            # Something unexpected went wrong (a strange page, a bug...). Instead of letting the
+            # program die during the night, we write the full error to the log and try again
+            # next round. logger.exception also records exactly where in the code it happened.
+            logger.exception("Unexpected error during the stock check. Trying again next round")
+
+        rounds += 1
+        if max_rounds is not None and rounds >= max_rounds:
+            return
+
+        logger.info("Next check in %d minutes", interval_seconds // 60)
+        sleep(interval_seconds)
+
+def interval_minutes(text):
+    """
+    Turns what you typed after --interval (always text, like "15") into a whole number,
+    and refuses values that are too small. Checking a shop every few seconds would
+    put needless load on their website and could get you blocked.
+    """
+    try:
+        minutes = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{text}' is not a whole number of minutes")
+
+    if minutes < MIN_INTERVAL_MINUTES:
+        raise argparse.ArgumentTypeError(
+            f"must be at least {MIN_INTERVAL_MINUTES} minutes, so we don't overload the shops"
+        )
+    return minutes
+
+def parse_args(argv=None):
+    """
+    Reads the options you type after "python src/main.py", for example:
+        python src/main.py --watch --interval 15
+
+    argparse does the reading for us, and also creates a help page automatically:
+        python src/main.py --help
+    argv=None means "use what was typed in the terminal". Tests pass their own list instead.
+    """
+    parser = argparse.ArgumentParser(
+        description="Check product pages and send a Discord message when one is restocked.",
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true", # a simple on/off switch: True if you type it, False if not
+        help="keep running and check again after every interval (stop with Ctrl+C)",
+    )
+    parser.add_argument(
+        "--interval",
+        type=interval_minutes,
+        default=DEFAULT_INTERVAL_MINUTES,
+        help=f"minutes between checks in watch mode (default {DEFAULT_INTERVAL_MINUTES}, "
+             f"minimum {MIN_INTERVAL_MINUTES})",
+    )
+    parser.add_argument(
+        "--inspect",
+        action="store_true",
+        help="show what each selector finds on the product pages and which phrases match "
+             "(only looks: saves nothing and sends no messages)",
+    )
+    parser.add_argument(
+        "--test-notification",
+        action="store_true",
+        help="only send a test message to Discord, to check your setup",
+    )
+    # argparse turns "--test-notification" into args.test_notification ("-" becomes "_")
+    return parser.parse_args(argv)
+
+def main():
+    args = parse_args()
+
+    project_root = Path(__file__).resolve().parent.parent # It locates the project's root directory based on where main.py lives. .resolve() turns path into its absolute resolved form
+
+    # Configure logging first, so everything after this point is recorded
+    setup_logging(project_root / "logs" / "stock_monitor.log")
+
+    # Read the secret Discord link from the .env file in the project folder
+    load_env_file(project_root / ".env")
+    webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip() # "" if it isn't set
+    if not webhook_url:
+        logger.warning("DISCORD_WEBHOOK_URL is not set: restocks will only appear in the log")
+
+    # Lets you check your Discord setup without waiting for a real restock
+    if args.test_notification:
+        if webhook_url and send_discord_notification(
+            webhook_url, "✅ Test message from Stock monitor: notifications work!"
+        ):
+            logger.info("Test notification sent. Check your Discord channel")
+        else:
+            logger.error("Test notification was not sent")
+        return
+
+    config_path = project_root / "config" / "products.json"
+    data_path = project_root / "data" / "stock_data.json"
+
+    if args.inspect:
+        run_inspect(config_path)
+        return
+
+    if not args.watch:
+        # Without --watch: check once and finish, like before
+        run_check(config_path, data_path, webhook_url)
+        return
+
+    logger.info("Watching products every %d minutes. Press Ctrl+C to stop", args.interval)
+    try:
+        # lambda creates a tiny function without a name. run_watch calls it every round,
+        # and it runs run_check with our three values.
+        run_watch(
+            lambda: run_check(config_path, data_path, webhook_url),
+            args.interval * 60, # minutes -> seconds, because time.sleep counts in seconds
+        )
+    except KeyboardInterrupt:
+        # Pressing Ctrl+C in the terminal raises KeyboardInterrupt. We catch it
+        # to say goodbye politely instead of printing a long error.
+        logger.info("Stopped by user")
 
 if __name__ == "__main__":
     main()
