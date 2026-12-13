@@ -20,6 +20,11 @@ UNKNOWN = "UNKNOWN"
 DEFAULT_INTERVAL_MINUTES = 10
 MIN_INTERVAL_MINUTES = 2
 
+# After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
+# a Discord warning. With checks every 10 minutes, 5 means about 50 minutes of problems.
+# A single problem is often temporary (a slow shop), so we don't warn about that.
+PROBLEM_ALERT_AFTER = 5
+
 # One logger for the whole app. We use a fixed name instead of __name__ because
 # __name__ is "__main__" when you run "python src/main.py" but "src.main" in the tests.
 logger = logging.getLogger("stock_monitor")
@@ -441,6 +446,40 @@ def build_restock_message(name, url):
     # The text that will appear in Discord. "\n" is a line break.
     return f"🟢 **{name}** is back in stock!\n{url}"
 
+def track_problem(previous_count, has_problem, threshold=PROBLEM_ALERT_AFTER):
+    """
+    Keeps count of the problem checks IN A ROW for one product and decides when to warn you.
+
+    Returns two values:
+    - the new count
+    - what to tell you: "problem" (just reached the threshold), "recovered" (works again
+      after a warning) or None (nothing to say)
+
+    We warn only at the exact moment the count REACHES the threshold (==), not every
+    round after it, so a broken product sends one warning, not one every 10 minutes.
+    """
+    if has_problem:
+        new_count = previous_count + 1
+        if new_count == threshold:
+            return new_count, "problem"
+        return new_count, None
+
+    # The check worked: the count goes back to 0. We only say "recovered"
+    # if you had received a warning before (count had reached the threshold)
+    if previous_count >= threshold:
+        return 0, "recovered"
+    return 0, None
+
+def build_problem_message(name, count, reason):
+    return (
+        f"⚠️ **{name}** could not be read for {count} checks in a row.\n"
+        f"Last problem: {reason}\n"
+        f"Run `python src\\main.py --inspect` to see what the monitor sees on the page."
+    )
+
+def build_recovered_message(name):
+    return f"✅ **{name}** can be read again. Monitoring is back to normal."
+
 def send_discord_notification(webhook_url, message):
     """
     Sends a message to a Discord channel through a "webhook".
@@ -489,7 +528,7 @@ def load_products(config_path):
         logger.error("%s contains invalid JSON: %s", config_path, error)
         return None
     
-def run_check(config_path, data_path, webhook_url):
+def run_check(config_path, data_path, webhook_url, problems_path):
     """
     ONE round of checking: read the product list, check every product once,
     send alerts for restocks and save the results. In watch mode this function
@@ -497,6 +536,9 @@ def run_check(config_path, data_path, webhook_url):
 
     The files are read again in every round, so you can edit products.json
     while the monitor is running and the next round will use your changes.
+
+    problems_path is the file that remembers how many problem checks in a row
+    each product has had, so the count survives when you restart the program.
     """
     logger.info("Stock check started")
 
@@ -511,6 +553,13 @@ def run_check(config_path, data_path, webhook_url):
     if stock_data is None:
         logger.error("Skipping this check: could not load stock data")
         return
+
+    # It's also a dictionary {product name: count}, so the same load function works.
+    # If this file is broken, we just start counting again: it's not worth stopping the check.
+    problem_counts = load_stock_data(problems_path)
+    if problem_counts is None:
+        logger.warning("Problem counts could not be read. Starting them again from 0")
+        problem_counts = {}
 
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
@@ -532,6 +581,9 @@ def run_check(config_path, data_path, webhook_url):
 
         result = check_product(url, selectors, in_stock_text, out_of_stock_text)
 
+        # problem_reason stays None when everything went fine
+        problem_reason = None
+
         if result["error"] is None:
             current_status = result["status"]
 
@@ -543,12 +595,32 @@ def run_check(config_path, data_path, webhook_url):
                     send_discord_notification(webhook_url, build_restock_message(name, url))
             if current_status in (IN_STOCK, OUT_OF_STOCK):
                 stock_data[name] = current_status
+            else:
+                problem_reason = "the button or its text was not recognized (result UNKNOWN)"
         else:
             # One product failing is not fatal: we log it and move on to the next one
             logger.warning("Check failed for %s: %s", name, result["error"])
+            problem_reason = f"the page could not be downloaded ({result['error'][:150]})"
+
+        # Count problems in a row, and warn you (once) if it keeps happening
+        count, alert = track_problem(problem_counts.get(name, 0), problem_reason is not None)
+        if count > 0:
+            problem_counts[name] = count
+        else:
+            problem_counts.pop(name, None) # remove the product from the counts: no problem now
+
+        if alert == "problem":
+            logger.warning("%s has had %d problem checks in a row", name, count)
+            if webhook_url:
+                send_discord_notification(webhook_url, build_problem_message(name, count, problem_reason))
+        elif alert == "recovered":
+            logger.info("%s can be read again", name)
+            if webhook_url:
+                send_discord_notification(webhook_url, build_recovered_message(name))
 
     if save_stock_data(data_path, stock_data):
         logger.debug("Stock data saved to %s", data_path)
+    save_stock_data(problems_path, problem_counts)
 
     logger.info("Stock check finished")
 
@@ -660,6 +732,7 @@ def main():
 
     config_path = project_root / "config" / "products.json"
     data_path = project_root / "data" / "stock_data.json"
+    problems_path = project_root / "data" / "problem_counts.json"
 
     if args.inspect:
         run_inspect(config_path)
@@ -667,15 +740,15 @@ def main():
 
     if not args.watch:
         # Without --watch: check once and finish, like before
-        run_check(config_path, data_path, webhook_url)
+        run_check(config_path, data_path, webhook_url, problems_path)
         return
 
     logger.info("Watching products every %d minutes. Press Ctrl+C to stop", args.interval)
     try:
         # lambda creates a tiny function without a name. run_watch calls it every round,
-        # and it runs run_check with our three values.
+        # and it runs run_check with our four values.
         run_watch(
-            lambda: run_check(config_path, data_path, webhook_url),
+            lambda: run_check(config_path, data_path, webhook_url, problems_path),
             args.interval * 60, # minutes -> seconds, because time.sleep counts in seconds
         )
     except KeyboardInterrupt:

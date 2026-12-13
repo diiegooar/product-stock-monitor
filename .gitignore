@@ -7,6 +7,7 @@ __pycache__/
 
 # Generated stock data
 data/stock_data.json
+data/problem_counts.json
 
 # Log files
 logs/

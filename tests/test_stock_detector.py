@@ -26,6 +26,10 @@ from src.main import (
     inspect_html,
     format_inspection,
     run_inspect,
+    track_problem,
+    build_problem_message,
+    build_recovered_message,
+    PROBLEM_ALERT_AFTER,
     parse_args,
     DEFAULT_INTERVAL_MINUTES,
     DEFAULT_HEADERS,
@@ -949,7 +953,7 @@ def test_run_check_sends_notification_on_restock(tmp_path, monkeypatch):
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, FAKE_WEBHOOK)
+    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json")
 
     assert len(sent) == 1
     assert "Pokemon Box" in sent[0]
@@ -968,7 +972,7 @@ def test_run_check_no_notification_when_still_out_of_stock(tmp_path, monkeypatch
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, FAKE_WEBHOOK)
+    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json")
 
     assert sent == []
 
@@ -984,7 +988,7 @@ def test_run_check_without_webhook_does_not_send(tmp_path, monkeypatch):
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, "") # "" = no webhook configured
+    run_check(config_path, data_path, "", tmp_path / "problems.json") # "" = no webhook configured
 
     assert sent == []
 
@@ -1092,3 +1096,118 @@ def test_run_inspect_reports_download_failure(tmp_path, monkeypatch, capsys):
 
 def test_parse_args_inspect():
     assert parse_args(["--inspect"]).inspect is True
+
+# --- Warning when a product keeps failing (feature B) ---
+
+def test_track_problem_counts_up():
+    assert track_problem(0, True, threshold=5) == (1, None)
+    assert track_problem(3, True, threshold=5) == (4, None)
+
+def test_track_problem_warns_exactly_at_threshold():
+    assert track_problem(4, True, threshold=5) == (5, "problem")
+
+def test_track_problem_warns_only_once():
+    # The 6th, 7th... problems in a row don't send another warning
+    assert track_problem(5, True, threshold=5) == (6, None)
+
+def test_track_problem_success_resets_count():
+    assert track_problem(3, False, threshold=5) == (0, None) # never warned, so nothing to say
+
+def test_track_problem_recovered_after_warning():
+    assert track_problem(7, False, threshold=5) == (0, "recovered")
+
+def test_problem_and_recovered_messages():
+    problem = build_problem_message("Pokemon Box", 5, "result UNKNOWN")
+    assert "Pokemon Box" in problem
+    assert "5 checks in a row" in problem
+    assert "result UNKNOWN" in problem
+    assert "--inspect" in problem
+
+    assert "Pokemon Box" in build_recovered_message("Pokemon Box")
+
+"""
+The next tests run run_check several times in a row, like watch mode does, and look
+at the Discord messages that would have been sent. "Reservar" is a button text that
+is in neither phrase list, so every check gives UNKNOWN: a problem.
+"""
+def run_rounds(tmp_path, monkeypatch, page, rounds, sent):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    problems_path = tmp_path / "problems.json"
+    monkeypatch.setattr("src.main.fetch_page", lambda url: page)
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+    for _ in range(rounds): # "_" because we don't need the round number
+        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+    return problems_path
+
+def test_warning_sent_once_after_repeated_unknown(tmp_path, monkeypatch):
+    sent = []
+    unknown_page = '<button class="buy-button">Reservar</button>'
+
+    run_rounds(tmp_path, monkeypatch, unknown_page, PROBLEM_ALERT_AFTER + 2, sent)
+
+    assert len(sent) == 1 # one warning, not one per round
+    assert "could not be read" in sent[0]
+
+def test_no_warning_before_threshold(tmp_path, monkeypatch):
+    sent = []
+    unknown_page = '<button class="buy-button">Reservar</button>'
+
+    problems_path = run_rounds(tmp_path, monkeypatch, unknown_page, PROBLEM_ALERT_AFTER - 1, sent)
+
+    assert sent == []
+    # The count is remembered in the file, ready for the next run
+    saved = json.loads(problems_path.read_text(encoding="utf-8"))
+    assert saved == {"Pokemon Box": PROBLEM_ALERT_AFTER - 1}
+
+def test_recovered_message_after_fix(tmp_path, monkeypatch):
+    sent = []
+    unknown_page = '<button class="buy-button">Reservar</button>'
+    problems_path = run_rounds(tmp_path, monkeypatch, unknown_page, PROBLEM_ALERT_AFTER, sent)
+
+    # The page is readable again (still sold out, so no restock message)
+    run_rounds(tmp_path, monkeypatch, '<button class="buy-button">Agotado</button>', 1, sent)
+
+    assert len(sent) == 2
+    assert "can be read again" in sent[1]
+    assert json.loads(problems_path.read_text(encoding="utf-8")) == {} # count cleared
+
+def test_download_failures_count_as_problems(tmp_path, monkeypatch):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    problems_path = tmp_path / "problems.json"
+
+    def fail_fetch(url):
+        raise httpx.ConnectError("No internet")
+    monkeypatch.setattr("src.main.fetch_page", fail_fetch)
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    for _ in range(PROBLEM_ALERT_AFTER):
+        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+
+    assert len(sent) == 1
+    assert "could not be downloaded" in sent[0]
+
+def test_broken_problem_file_does_not_stop_the_check(tmp_path, monkeypatch):
+    config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
+    problems_path = tmp_path / "problems.json"
+    problems_path.write_text("{ broken", encoding="utf-8")
+    monkeypatch.setattr(
+        "src.main.fetch_page",
+        lambda url: '<button class="buy-button">Añadir al carrito</button>',
+    )
+    sent = []
+    monkeypatch.setattr(
+        "src.main.send_discord_notification",
+        lambda webhook_url, message: sent.append(message),
+    )
+
+    run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+
+    assert len(sent) == 1 # the restock was still detected and announced
+    assert json.loads(problems_path.read_text(encoding="utf-8")) == {} # file repaired
