@@ -1,4 +1,6 @@
 """Tests for the security limits: page size and safe Discord messages."""
+from pathlib import Path
+
 import httpx
 import pytest
 
@@ -75,6 +77,24 @@ def test_check_redirect_is_safe(original, new, allowed):
     else:
         with pytest.raises(fetching.UnsafeAddressError):
             fetching.check_redirect_is_safe(original, new)
+
+# --- requirements.txt ---
+
+def test_requirements_file_is_plain_utf8():
+    """
+    requirements.txt must be plain UTF-8 text. In Windows PowerShell 5.1,
+    "pip freeze > requirements.txt" saves it as UTF-16 instead. pip still reads that,
+    but Dependabot and the security audit can't, so they would silently stop checking
+    your libraries for updates and known vulnerabilities.
+    """
+    raw = (Path(__file__).parent.parent / "requirements.txt").read_bytes()
+
+    assert not raw.startswith((b"\xff\xfe", b"\xfe\xff")), (
+        "requirements.txt is saved as UTF-16. Re-save it as UTF-8, for example with: "
+        "python -m pip freeze | Set-Content -Encoding ascii requirements.txt"
+    )
+    assert b"\x00" not in raw
+    raw.decode("utf-8") # raises an error if it isn't valid UTF-8
 
 # --- Discord messages ---
 
