@@ -40,6 +40,8 @@ INFO     Next check in 10 minutes
 - **Restock alerts**: a Discord message when a product goes from sold out to available.
 - **Price drop alerts**: optional, per product. Prices in Spanish (`1.299,99 €`) and
   English (`$1,299.99`) formats are both understood.
+- **JavaScript pages**: for shops that add the buy button with JavaScript, the monitor can
+  read the page with a hidden, locked-down Chromium browser (Playwright). See [Security](#security).
 - **Watch mode**: checks again every N minutes (10 by default, at least 2) until you stop it.
 - **`--inspect` command**: shows what the monitor sees on each page (which selector found
   the button, its text, which phrases matched, the price) with hints when something is
@@ -53,14 +55,16 @@ INFO     Next check in 10 minutes
 - **Robust**: one product failing never stops the others, a damaged file is reported in
   the log instead of crashing the program, and an unexpected error in watch mode is logged
   and retried on the next round.
-- **Secrets stay private**: the Discord webhook link lives in a `.env` file that git
-  ignores, and it is never written to the logs.
+- **Secure by design**: the webhook link stays in a git-ignored `.env` file and never
+  reaches the logs, pages can't reach your home network, page size is limited, and
+  dependencies are audited automatically. See [Security](#security).
 
 ## How it works
 
 For every product in `config/products.json`, one check does this:
 
-1. **Download** the page with browser-like headers (`httpx`).
+1. **Download** the page with browser-like headers (`httpx`), or, for products with
+   `"use_browser": true`, open it in a hidden browser and let its JavaScript run (Playwright).
 2. **Find the buy button** with the first CSS selector that matches (`BeautifulSoup`).
 3. **Read its text** and compare it with your phrases: `IN_STOCK`, `OUT_OF_STOCK`,
    or `UNKNOWN` when it can't tell.
@@ -84,11 +88,21 @@ python -m venv .venv
 
 # Install the libraries
 python -m pip install -r requirements.txt
+
+# Install the hidden browser (only needed for products with "use_browser": true)
+python -m playwright install --only-shell chromium
 ```
 
 ### 1. Add the products to watch
 
-Edit `config/products.json`. It holds a list of products, each one between `{ }`:
+Create your own product list from the template, then edit it:
+
+```powershell
+Copy-Item config\products.example.json config\products.json
+```
+
+`config/products.json` is ignored by git, so the products you watch stay private.
+It holds a list of products, each one between `{ }`:
 
 ```json
 [
@@ -111,6 +125,7 @@ Edit `config/products.json`. It holds a list of products, each one between `{ }`
 | `in_stock_text` | yes | Button texts that mean "you can buy it". |
 | `out_of_stock_text` | yes | Button texts that mean "sold out". |
 | `price_selector` | no | CSS selectors for the price. Add it to get price drop alerts. |
+| `use_browser` | no | `true` to read the page with the hidden browser, for shops that add the button with JavaScript. Slower (a few seconds per product), so only use it where needed. |
 
 To find a selector: in your browser, right-click the button > **Inspect**, and look at its
 `class` or `id` (`class="buy-button"` becomes `.buy-button`, `id="add-to-cart"` becomes `#add-to-cart`).
@@ -120,6 +135,9 @@ Then check that the monitor reads the page the way you expect:
 ```powershell
 python -m src.main --inspect
 ```
+
+If `--inspect` finds nothing but the selector is right, the shop probably adds the button
+with JavaScript: add `"use_browser": true` to that product and run `--inspect` again.
 
 ### 2. Connect Discord
 
@@ -153,7 +171,8 @@ restarting.
 src/
 ├── main.py         start of the program: command-line options
 ├── monitor.py      one round of checks, the watch loop, problem counting
-├── fetching.py     downloading pages
+├── fetching.py     downloading pages (size limit, safe redirects)
+├── browser.py      reading JavaScript pages with a locked-down hidden browser
 ├── detection.py    finding the button and deciding IN_STOCK / OUT_OF_STOCK / UNKNOWN
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
@@ -162,27 +181,33 @@ src/
 ├── storage.py      saving and loading the JSON files in data/
 └── log_setup.py    logging to the terminal and to logs/stock_monitor.log
 tests/              automated tests (pytest)
-config/             products.json, your product list
+config/             products.example.json (template) and products.json (your private list)
 data/               what the monitor remembers between checks (created automatically)
 logs/               log files (created automatically)
 ```
 
 ## Tests
 
-The project has automated tests for every module. They never use the internet: web pages
-and Discord are replaced with fakes, so the tests are fast and always give the same result.
+The project has automated tests for every module. They never use the internet: Discord is
+replaced with a fake, and web pages come either from fakes or from a tiny web server the
+tests start on your own computer. The browser tests open real pages in the real hidden
+browser, including hostile ones (redirects to your router, huge pages, downloads).
 
 ```powershell
 python -m pytest
 ```
 
-GitHub Actions also runs them on Linux and Windows on every push to `main`. That's the
-badge at the top of this page.
+GitHub Actions also runs them on Linux and Windows on every push to `main` (that's the
+badge at the top of this page). A second workflow checks the dependencies for known
+vulnerabilities on every push and every week.
 
 ## Design decisions
 
-- **Plain HTTP requests instead of a real browser**: fast, light and easy to test. The
-  downside is that pages built by JavaScript can't be read (see Limitations).
+- **Plain HTTP requests by default, a browser only when asked**: a normal download takes
+  a fraction of a second, while a browser takes a few seconds and runs code from the
+  website. So the browser is opt-in, per product, with `use_browser`.
+- **A fresh browser for every page**: slower than reusing one, but nothing (cookies,
+  logins, scripts) can carry over from one site to another.
 - **Alerts only on changes**: a restock is a change from `OUT_OF_STOCK` to `IN_STOCK`,
   so you get one message per restock, not one per check. Problem warnings are sent once,
   when a problem reaches 5 checks in a row.
@@ -193,10 +218,25 @@ badge at the top of this page.
 - **JSON files for storage**: a database would be more than this project needs, and
   JSON files can be opened and read by anyone.
 
+## Security
+
+Web pages are treated as potentially hostile, especially with `use_browser`, where their
+JavaScript runs. In short:
+
+- Chromium runs with its **sandbox on**, in a **new empty profile** for every page, with
+  downloads, permissions, pop-ups and service workers refused.
+- Pages **can't reach your home network** (router, printer...), not even through redirects.
+- **Size and time limits** on every download, and HTTPS certificates are always checked.
+- Discord messages **can't ping** `@everyone`, and the webhook link never reaches the logs.
+- Dependencies are **pinned, audited** (pip-audit) and **updated** (Dependabot);
+  GitHub Actions are pinned to exact commits with read-only access.
+
+The full list, what you should do yourself, and the known limitations are in [SECURITY.md](SECURITY.md).
+
 ## Limitations and responsible use
 
-- **JavaScript pages**: if the buy button is added by JavaScript after the page loads,
-  the monitor can't see it. `--inspect` helps you notice this.
+- **Some JavaScript pages still can't be read**: pages that need a login, a cookie banner
+  click, or scrolling before showing the button are not supported.
 - **Bot protection**: some shops block automated requests (for example with Cloudflare).
   The monitor does not try to get around these protections.
 - **Be gentle with shops**: the minimum interval is 2 minutes on purpose. Only monitor
@@ -204,7 +244,6 @@ badge at the top of this page.
 
 ## Possible next steps
 
-- Read JavaScript-built pages with a headless browser (Playwright)
 - Keep a CSV history of prices and stock, to see changes over time
 - Wait longer when a shop answers "too many requests" (HTTP 429)
 - An `"enabled"` flag to pause a product without deleting it

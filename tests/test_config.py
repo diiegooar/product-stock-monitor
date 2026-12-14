@@ -1,9 +1,10 @@
 """Tests for the clear reasons given for invalid products (feature C)."""
 import json
+from pathlib import Path
 
 import pytest
 
-from src.config import find_product_problem, is_valid_product, product_label
+from src.config import find_product_problem, is_valid_product, load_products, product_label
 from src.inspection import run_inspect
 from src.monitor import run_check
 
@@ -68,6 +69,20 @@ def test_product_label():
     assert product_label(make_product(), 2) == 'Product #2 ("Pokemon Box")'
     assert product_label(make_product(name=None), 2) == "Product #2" # no name to show
     assert product_label("not a product", 3) == "Product #3"
+
+def test_missing_products_file_points_to_the_example(tmp_path, caplog):
+    assert load_products(tmp_path / "products.json") is None
+    assert "Copy config/products.example.json to config/products.json" in caplog.text
+
+def test_example_products_file_is_valid():
+    # The template everyone copies must always pass validation. Path(__file__).parent.parent
+    # is the project folder (this test file is in tests/, one level down).
+    example_path = Path(__file__).parent.parent / "config" / "products.example.json"
+    products = load_products(example_path)
+
+    assert products # not None and not empty
+    for product in products:
+        assert find_product_problem(product) is None
 
 def write_config(tmp_path, products):
     config_path = tmp_path / "products.json"

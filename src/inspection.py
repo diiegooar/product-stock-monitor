@@ -63,12 +63,19 @@ def inspect_html(html, selectors, in_stock_text, out_of_stock_text, price_select
 
     return report
 
-def format_inspection(name, url, report):
+def format_inspection(name, url, report, used_browser=False):
     """
     Turns the report from inspect_html into readable lines of text, with a hint
     when something looks wrong. Returns one text with line breaks ("\\n") in it.
+    used_browser says whether the page was read with the hidden browser (use_browser).
     """
-    lines = [f"=== {name} ===", f"URL: {url}", "Selectors (tried in order, the first one found is used):"]
+    method = "hidden browser (use_browser)" if used_browser else "normal download"
+    lines = [
+        f"=== {name} ===",
+        f"URL: {url}",
+        f"Read with: {method}",
+        "Selectors (tried in order, the first one found is used):",
+    ]
 
     used_marked = False
     for number, item in enumerate(report["selectors"], start=1):
@@ -102,11 +109,16 @@ def format_inspection(name, url, report):
 
     # Hints for the three usual problems
     if report["used_text"] is None:
-        lines.append(
+        hint = (
             "Hint: no selector found anything. Right-click the button > Inspect to check the "
-            "selector, and press Ctrl+U to see if the button is in the raw page at all "
-            "(if not, the shop adds it with JavaScript and the monitor can't see it)."
+            "selector."
         )
+        if not used_browser:
+            hint += (
+                " If the selector is right, the shop probably adds the button with JavaScript: "
+                'add "use_browser": true to this product in products.json.'
+            )
+        lines.append(hint)
     elif report["in_matches"] and report["out_matches"]:
         lines.append("Hint: phrases from BOTH lists matched, so the monitor can't decide.")
     elif report["status"] == detection.UNKNOWN:
@@ -136,9 +148,10 @@ def run_inspect(config_path):
             print(f"=== {config.product_label(product, position)} ===\nInvalid in products.json: {problem}")
             continue
 
+        use_browser = product.get("use_browser", False)
         try:
-            html = fetching.fetch_page(product["url"])
-        except httpx.HTTPError as error:
+            html = fetching.get_html(product["url"], use_browser)
+        except (httpx.HTTPError, fetching.FetchError) as error:
             print(f"=== {product['name']} ===\nURL: {product['url']}\nCould not download the page: {error}")
             continue
 
@@ -149,4 +162,4 @@ def run_inspect(config_path):
             product["out_of_stock_text"],
             product.get("price_selector"), # None if this product has no price_selector
         )
-        print(format_inspection(product["name"], product["url"], report))
+        print(format_inspection(product["name"], product["url"], report, use_browser))

@@ -17,7 +17,13 @@ def load_products(config_path):
             return products
 
     except FileNotFoundError:
-        logger.error("Product config not found: %s", config_path)
+        # Your real products.json is private (git ignores it), so a fresh copy of the
+        # project doesn't have one yet. We point to the template instead of just failing.
+        logger.error(
+            "Product config not found: %s. Copy config/products.example.json to "
+            "config/products.json and put your products in it",
+            config_path,
+        )
         return None
     except json.JSONDecodeError as error:
         logger.error("%s contains invalid JSON: %s", config_path, error)
@@ -35,7 +41,11 @@ REQUIRED_LIST_FIELDS = {
 OPTIONAL_LIST_FIELDS = {
     "price_selector": '[".price"]',
 }
-ALL_FIELDS = REQUIRED_TEXT_FIELDS + list(REQUIRED_LIST_FIELDS) + list(OPTIONAL_LIST_FIELDS)
+# Optional on/off switches. In JSON they are written true or false, WITHOUT quotes.
+OPTIONAL_SWITCH_FIELDS = ["use_browser"]
+ALL_FIELDS = (
+    REQUIRED_TEXT_FIELDS + list(REQUIRED_LIST_FIELDS) + list(OPTIONAL_LIST_FIELDS) + OPTIONAL_SWITCH_FIELDS
+)
 
 def text_field_problem(product, field):
     """Checks one text field, like "name". Returns what's wrong, or None if it's fine."""
@@ -108,6 +118,12 @@ def find_product_problem(product):
             problem = list_field_problem(product, field, example)
             if problem:
                 return problem
+
+    # isinstance(value, bool) is only True for real true/false. "true" in quotes is a
+    # TEXT, and any non-empty text counts as "yes" in Python, even "false"! So we refuse it.
+    for field in OPTIONAL_SWITCH_FIELDS:
+        if field in product and not isinstance(product[field], bool):
+            return f'"{field}" must be true or false, without quotes'
 
     return None
 

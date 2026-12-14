@@ -1,0 +1,38 @@
+# Checks every library in requirements.txt against public lists of known security holes
+# (the PyPI and OSV vulnerability databases). If one is found, the run turns red and
+# GitHub emails you, with the library name and the version that fixes it.
+name: Security audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  # New vulnerabilities are found in OLD versions all the time, even when you change
+  # nothing. So we also check every Monday at 06:00 (UTC). "cron" is a standard way to
+  # write schedules: minute hour day-of-month month day-of-week.
+  schedule:
+    - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  pip-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pip-audit
+        run: python -m pip install "pip-audit==2.10.1"
+
+      # --no-deps --disable-pip: check exactly the versions written in requirements.txt
+      # (every library is listed there with its exact version), without installing them
+      - name: Check requirements.txt for known vulnerabilities
+        run: pip-audit -r requirements.txt --no-deps --disable-pip --desc on

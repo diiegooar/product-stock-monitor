@@ -1,0 +1,38 @@
+[
+    {
+        "name": "Example Box",
+        "url": "https://shop.example/example-box",
+        "stock_selector": [
+            ".buy-button",
+            "#add-to-cart"
+        ],
+        "in_stock_text": [
+            "Add to cart",
+            "Añadir al carrito",
+            "Disponible"
+        ],
+        "out_of_stock_text": [
+            "Sold out",
+            "Out of stock",
+            "No disponible",
+            "Agotado"
+        ],
+        "price_selector": [
+            ".product-price"
+        ]
+    },
+    {
+        "name": "Example JavaScript shop",
+        "url": "https://shop.example/js-product",
+        "stock_selector": [
+            "button.add-to-cart"
+        ],
+        "in_stock_text": [
+            "Add to cart"
+        ],
+        "out_of_stock_text": [
+            "Sold out"
+        ],
+        "use_browser": true
+    }
+]

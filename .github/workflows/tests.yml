@@ -9,6 +9,12 @@ on:
   pull_request:
   workflow_dispatch: # adds a "Run workflow" button in the Actions tab, to run it by hand
 
+# SECURITY: every run gets a temporary GitHub key. By default it may be allowed to change
+# the repository; we only allow it to READ the code ("least privilege"). Even if a
+# library used during the run were malicious, it couldn't push code to your repo.
+permissions:
+  contents: read
+
 jobs:
   test:
     # The "matrix" runs the same steps twice, once on Linux and once on Windows,
@@ -20,11 +26,16 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      # 1. Download the code of this repository onto GitHub's computer
-      - uses: actions/checkout@v5
+      # 1. Download the code of this repository onto GitHub's computer.
+      # SECURITY: actions are locked to an exact commit ID (the long code), not just "v7".
+      # A version name like "v7" can be moved to different code later; a commit ID can't.
+      # The comment says which version it is. Dependabot keeps these up to date.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false # don't leave the temporary GitHub key on disk
 
       # 2. Install Python (the same version used to build the project)
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: pip # remember downloaded packages, so the next runs are faster
@@ -33,6 +44,21 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      # 4. Run all the tests. If one fails, this step fails and the run turns red.
+      # 4. Install the hidden browser. --with-deps also installs the system libraries it
+      #    needs on Linux. --only-shell installs just the small headless version.
+      - name: Install browser
+        run: python -m playwright install --with-deps --only-shell chromium
+
+      # 5. Ubuntu blocks the feature Chromium's sandbox uses ("user namespaces") unless
+      #    it's allowed. We allow it, so the browser runs WITH its sandbox, like at home.
+      - name: Allow the browser sandbox (Linux)
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # 6. Run all the tests. If one fails, this step fails and the run turns red.
+      #    REQUIRE_BROWSER_TESTS makes the browser tests FAIL instead of being skipped if
+      #    the browser can't start, so a broken browser setup can never pass unnoticed.
       - name: Run tests
-        run: python -m pytest -v
+        run: python -m pytest -v -rs
+        env:
+          REQUIRE_BROWSER_TESTS: "1"

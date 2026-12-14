@@ -1,0 +1,16 @@
+# Dependabot is a GitHub robot. Once a week it checks whether newer versions exist of
+# the libraries in requirements.txt and of the GitHub actions in .github/workflows.
+# If so, it opens a pull request with the update. Your tests run on it automatically,
+# so you can see whether the update breaks anything before you merge it.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly

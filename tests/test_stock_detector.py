@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import os
@@ -596,18 +597,25 @@ headers and options we send) and returns a ready-made httpx.Response.
 A Response needs a Request attached, otherwise raise_for_status() can't build its error.
 """
 def make_fake_get(status_code, text, calls):
-    def fake_get(url, **kwargs):
-        calls.append({"url": url, **kwargs})
-        return httpx.Response(
+    """
+    A fake for httpx.stream, the function fetch_page uses to download.
+    httpx.stream is used with "with ... as response", so the fake must work with "with" too:
+    @contextlib.contextmanager turns a function with "yield" into something "with" accepts.
+    Whatever is yielded becomes "response" inside the with block.
+    """
+    @contextlib.contextmanager
+    def fake_stream(method, url, **kwargs):
+        calls.append({"method": method, "url": url, **kwargs})
+        yield httpx.Response(
             status_code,
             text=text,
-            request=httpx.Request("GET", url),
+            request=httpx.Request(method, url),
         )
-    return fake_get
+    return fake_stream
 
 def test_fetch_page_sends_browser_headers(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, "<html></html>", calls))
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(200, "<html></html>", calls))
 
     fetch_page("https://example.com")
 
@@ -616,30 +624,32 @@ def test_fetch_page_sends_browser_headers(monkeypatch):
     assert "python-httpx" not in sent_headers["User-Agent"]
     assert sent_headers["User-Agent"].startswith("Mozilla/5.0")
 
-def test_fetch_page_follows_redirects_and_uses_timeout(monkeypatch):
+def test_fetch_page_checks_redirects_itself_and_uses_timeout(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, "<html></html>", calls))
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(200, "<html></html>", calls))
 
     fetch_page("https://example.com")
 
-    assert calls[0]["follow_redirects"] is True
+    # httpx must NOT follow redirects on its own: fetch_page follows them after checking
+    # each new address (see the redirect tests in test_security.py)
+    assert calls[0]["follow_redirects"] is False
     assert calls[0]["timeout"] == 10
 
 def test_fetch_page_returns_html(monkeypatch):
     html = '<button class="buy-button">Add to cart</button>'
-    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, html, []))
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(200, html, []))
 
     assert fetch_page("https://example.com") == html
 
 def test_fetch_page_raises_on_blocked_request(monkeypatch):
-    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(403, "Forbidden", []))
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(403, "Forbidden", []))
 
     with pytest.raises(httpx.HTTPStatusError):
         fetch_page("https://example.com")
 
 def test_check_product_reports_blocked_request(monkeypatch):
     # End to end: a 403 from the shop becomes an error result, not a crash
-    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(403, "Forbidden", []))
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(403, "Forbidden", []))
 
     result = check_product("https://example.com", [".buy-button"], ["Add to cart"], ["Sold out"])
 
@@ -816,7 +826,7 @@ def test_send_discord_notification_posts_message(monkeypatch):
 
     assert result is True
     assert calls[0]["url"] == FAKE_WEBHOOK
-    assert calls[0]["json"] == {"content": "Back in stock!"}
+    assert calls[0]["json"]["content"] == "Back in stock!"
 
 def test_send_discord_notification_failure_returns_false(monkeypatch, caplog):
     monkeypatch.setattr("src.notify.httpx.post", make_fake_post(404, []))

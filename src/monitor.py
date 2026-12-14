@@ -38,16 +38,19 @@ def track_problem(previous_count, has_problem, threshold=PROBLEM_ALERT_AFTER):
         return 0, "recovered"
     return 0, None
 
-def check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors=None):
+def check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors=None, use_browser=False):
     """
     Downloads the page ONCE and reads both the stock status and (if you asked for it) the price.
 
     price_selectors=None means "this product has no price_selector": the price is then None.
     The "=None" is a default value, used when the caller doesn't pass that argument.
+    use_browser=True downloads the page with the hidden browser (for JavaScript pages).
     """
     try:
-        html = fetching.fetch_page(url)
-    except httpx.HTTPError as error:
+        html = fetching.get_html(url, use_browser)
+    # A tuple (A, B) after "except" catches either kind of error:
+    # httpx errors from a normal download, or our own FetchError (page too big, browser problem)
+    except (httpx.HTTPError, fetching.FetchError) as error:
         return {
             "status": None,
             "price": None,
@@ -140,7 +143,10 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
         # .get() returns None when the product has no "price_selector" (it's optional)
         price_selectors = product.get("price_selector")
 
-        result = check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors)
+        result = check_product(
+            url, selectors, in_stock_text, out_of_stock_text, price_selectors,
+            product.get("use_browser", False), # False if the product doesn't say
+        )
 
         # problem_reason stays None when everything went fine
         problem_reason = None

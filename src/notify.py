@@ -4,6 +4,8 @@ import httpx
 from src import prices
 from src.log_setup import logger
 
+DISCORD_MAX_LENGTH = 2000 # the longest message Discord accepts
+
 def build_restock_message(name, url):
     # The text that will appear in Discord. "\n" is a line break.
     return f"🟢 **{name}** is back in stock!\n{url}"
@@ -35,12 +37,24 @@ def send_discord_notification(webhook_url, message):
     (an HTTP POST request, the same kind a browser sends when you submit a form)
     makes the message appear in your channel.
 
-    - json={"content": message}: Discord expects the text under the name "content"
+    - json=payload: Discord expects the text under the name "content"
     - returns True if Discord accepted it, False if something went wrong.
       A failed notification must never stop the stock check, so we log it instead of crashing.
     """
+    # Discord refuses messages over 2000 characters; we shorten instead of losing the alert
+    if len(message) > DISCORD_MAX_LENGTH:
+        message = message[:DISCORD_MAX_LENGTH - 3] + "..."
+
+    payload = {
+        "content": message,
+        # "allowed_mentions" with an empty "parse" list = never notify anyone, even if the
+        # text contains "@everyone", "@here" or a user/role mention. Parts of our messages
+        # can come from outside (product names, error texts from a shop), so this stops
+        # anyone from using the monitor to ping everybody in your server.
+        "allowed_mentions": {"parse": []},
+    }
     try:
-        response = httpx.post(webhook_url, json={"content": message}, timeout=10)
+        response = httpx.post(webhook_url, json=payload, timeout=10)
         response.raise_for_status()
         return True
     except httpx.HTTPStatusError as error:

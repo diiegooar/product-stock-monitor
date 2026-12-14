@@ -5,6 +5,9 @@ __pycache__/
 .pytest_cache/
 .vscode/
 
+# Your own product list stays private. config/products.example.json is the shared template.
+config/products.json
+
 # Generated stock data
 data/stock_data.json
 data/problem_counts.json
