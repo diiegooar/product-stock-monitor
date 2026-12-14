@@ -1,0 +1,38 @@
+# GitHub Actions: GitHub runs these steps on its own computers every time you push to
+# main (or open a pull request), and shows a green tick or a red cross on the repository.
+name: Tests
+
+# "on" says WHEN this runs
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # adds a "Run workflow" button in the Actions tab, to run it by hand
+
+jobs:
+  test:
+    # The "matrix" runs the same steps twice, once on Linux and once on Windows,
+    # to prove the program doesn't depend on one operating system.
+    strategy:
+      fail-fast: false # if one fails, still finish the other, so we see both results
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      # 1. Download the code of this repository onto GitHub's computer
+      - uses: actions/checkout@v5
+
+      # 2. Install Python (the same version used to build the project)
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip # remember downloaded packages, so the next runs are faster
+
+      # 3. Install the libraries listed in requirements.txt
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      # 4. Run all the tests. If one fails, this step fails and the run turns red.
+      - name: Run tests
+        run: python -m pytest -v
