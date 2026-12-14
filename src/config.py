@@ -1,4 +1,5 @@
 """Reading your settings: the product list (products.json) and secrets (.env)."""
+import difflib # part of Python: compares texts and finds similar ones
 import json
 import os
 
@@ -22,60 +23,106 @@ def load_products(config_path):
         logger.error("%s contains invalid JSON: %s", config_path, error)
         return None
 
-def is_valid_product(product):
+# The fields a product must have, with an example of each to show in error messages.
+# Text fields hold one text; list fields hold several texts in [square brackets].
+REQUIRED_TEXT_FIELDS = ["name", "url"]
+REQUIRED_LIST_FIELDS = {
+    "stock_selector": '[".buy-button"]',
+    "in_stock_text": '["Add to cart"]',
+    "out_of_stock_text": '["Sold out"]',
+}
+# Fields you MAY add. A product without them simply doesn't use that feature.
+OPTIONAL_LIST_FIELDS = {
+    "price_selector": '[".price"]',
+}
+ALL_FIELDS = REQUIRED_TEXT_FIELDS + list(REQUIRED_LIST_FIELDS) + list(OPTIONAL_LIST_FIELDS)
 
+def text_field_problem(product, field):
+    """Checks one text field, like "name". Returns what's wrong, or None if it's fine."""
+    if field not in product:
+        return f'"{field}" is missing'
+    value = product[field]
+    if not isinstance(value, str):
+        return f'"{field}" must be a text in quotes, like "..."'
+    if value.strip() == "":
+        return f'"{field}" is empty'
+    return None
+
+def list_field_problem(product, field, example):
+    """Checks one list field, like "stock_selector". Returns what's wrong, or None if it's fine."""
+    if field not in product:
+        return f'"{field}" is missing. Add it, for example: "{field}": {example}'
+    value = product[field]
+    if not isinstance(value, list):
+        return f'"{field}" must be a list in square brackets, like {example}'
+    if len(value) == 0:
+        return f'"{field}" is an empty list. Add at least one item, like {example}'
+    # We also say WHICH item is wrong: "item 2" is easier to find than "some item"
+    for number, item in enumerate(value, start=1):
+        if not isinstance(item, str):
+            return f'item {number} of "{field}" must be a text in quotes'
+        if item.strip() == "":
+            return f'item {number} of "{field}" is empty'
+    return None
+
+def find_product_problem(product):
+    """
+    Looks for the FIRST thing wrong with one product from products.json and describes it
+    in words, so you know exactly what to fix. Returns None if the product is fine.
+
+    Returning None for "no problem" lets us write:  problem = find_product_problem(product)
+    and then  if problem: ...  (a text is "true", None is "false").
+    """
     if not isinstance(product, dict):
-        return False
+        return "each product must be written between { and }, with its fields inside"
 
-    name = product.get("name")
-    url = product.get("url")
-    stock_selector = product.get("stock_selector")
-    in_stock_text = product.get("in_stock_text")
-    out_of_stock_text = product.get("out_of_stock_text")
+    # 1. Unknown field names are usually typos. Without this check, a typo in an OPTIONAL
+    #    field ("price_selecter") would be silently ignored and price tracking would just
+    #    never happen. get_close_matches finds the known name that looks most like it.
+    for field in product:
+        if field not in ALL_FIELDS:
+            suggestion = difflib.get_close_matches(field, ALL_FIELDS, n=1)
+            if suggestion:
+                return f'unknown field "{field}". Did you mean "{suggestion[0]}"?'
+            return f'unknown field "{field}". Valid fields: {", ".join(ALL_FIELDS)}'
 
-    if not (isinstance(name, str) and name.strip() != ""):
-        return False
+    # 2. The required fields, in the order they are usually written
+    for field in REQUIRED_TEXT_FIELDS:
+        problem = text_field_problem(product, field)
+        if problem:
+            return problem
 
-    if not (isinstance(url, str) and url.strip() != ""):
-        return False
+    # A URL without "https://" can't be downloaded: better to say so now, clearly
+    if not product["url"].strip().startswith(("http://", "https://")):
+        return '"url" must start with http:// or https://'
 
-    if not (isinstance(stock_selector, list) and len(stock_selector) > 0):
-        return False
+    # .items() gives each name together with its value: ("stock_selector", '[".buy-button"]')...
+    for field, example in REQUIRED_LIST_FIELDS.items():
+        problem = list_field_problem(product, field, example)
+        if problem:
+            return problem
 
-    if not (isinstance(in_stock_text, list) and len(in_stock_text) > 0):
-        return False
+    # 3. Optional fields are only checked if you wrote them
+    for field, example in OPTIONAL_LIST_FIELDS.items():
+        if field in product:
+            problem = list_field_problem(product, field, example)
+            if problem:
+                return problem
 
-    if not (isinstance(out_of_stock_text, list) and len(out_of_stock_text) > 0):
-        return False
+    return None
 
-    if not all(
-        isinstance(selector, str) and selector.strip() != ""
-        for selector in stock_selector
-    ):
-        return False
+def is_valid_product(product):
+    """The short yes/no version: True when find_product_problem finds nothing wrong."""
+    return find_product_problem(product) is None
 
-    if not all(
-        isinstance(stock_text, str) and stock_text.strip() != ""
-        for stock_text in in_stock_text
-    ):
-        return False
-
-    if not all(
-        isinstance(out_stock_text, str) and out_stock_text.strip() != ""
-        for out_stock_text in out_of_stock_text
-    ):
-        return False
-
-    # price_selector is OPTIONAL: a product without it simply has no price tracking.
-    # But if you do write it, it must be a non-empty list of non-empty texts, like stock_selector.
-    if "price_selector" in product:
-        price_selector = product["price_selector"]
-        if not (isinstance(price_selector, list) and len(price_selector) > 0):
-            return False
-        if not all(isinstance(selector, str) and selector.strip() != "" for selector in price_selector):
-            return False
-
-    return True
+def product_label(product, position):
+    """
+    How we name a product in messages: 'Product #2 ("Pokemon Box")', or just
+    'Product #2' if it has no usable name (maybe the name is what's broken).
+    """
+    if isinstance(product, dict) and isinstance(product.get("name"), str) and product["name"].strip():
+        return f'Product #{position} ("{product["name"]}")'
+    return f"Product #{position}"
 
 def load_env_file(env_path):
     """

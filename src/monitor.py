@@ -117,8 +117,12 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
 
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
-        if not config.is_valid_product(product):
-            logger.warning("Product #%d in products.json is invalid. Skipping", position)
+        problem = config.find_product_problem(product)
+        if problem:
+            logger.warning(
+                "%s in products.json is invalid: %s. Skipping it",
+                config.product_label(product, position), problem,
+            )
             continue
 
         name = product["name"]

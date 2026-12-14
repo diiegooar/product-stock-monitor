@@ -131,8 +131,9 @@ def run_inspect(config_path):
 
     for position, product in enumerate(products, start=1):
         print() # an empty line between products
-        if not config.is_valid_product(product):
-            print(f"=== Product #{position} ===\nInvalid product in products.json (missing or empty field)")
+        problem = config.find_product_problem(product)
+        if problem:
+            print(f"=== {config.product_label(product, position)} ===\nInvalid in products.json: {problem}")
             continue
 
         try:
