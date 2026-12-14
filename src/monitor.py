@@ -3,7 +3,7 @@ import time
 
 import httpx
 
-from src import config, detection, fetching, notify, storage
+from src import config, detection, fetching, notify, prices, storage
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -38,21 +38,42 @@ def track_problem(previous_count, has_problem, threshold=PROBLEM_ALERT_AFTER):
         return 0, "recovered"
     return 0, None
 
-def check_product(url, selectors, in_stock_text, out_of_stock_text):
+def check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors=None):
+    """
+    Downloads the page ONCE and reads both the stock status and (if you asked for it) the price.
+
+    price_selectors=None means "this product has no price_selector": the price is then None.
+    The "=None" is a default value, used when the caller doesn't pass that argument.
+    """
     try:
         html = fetching.fetch_page(url)
     except httpx.HTTPError as error:
         return {
             "status": None,
+            "price": None,
             "error": str(error),
         }
 
+    price = None
+    if price_selectors:
+        price = prices.extract_price(html, price_selectors)
+
     return {
         "status": detection.detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text),
+        "price": price,
         "error": None,
     }
 
-def run_check(config_path, data_path, webhook_url, problems_path):
+def has_price_dropped(previous_price, current_price):
+    """
+    True only when we know BOTH prices and the new one is lower.
+    The first time we see a product there is no previous price, so no alert.
+    """
+    if previous_price is None or current_price is None:
+        return False
+    return current_price < previous_price
+
+def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
     """
     ONE round of checking: read the product list, check every product once,
     send alerts for restocks and save the results. In watch mode this function
@@ -63,6 +84,8 @@ def run_check(config_path, data_path, webhook_url, problems_path):
 
     problems_path is the file that remembers how many problem checks in a row
     each product has had, so the count survives when you restart the program.
+    prices_path is the file with the last price seen for each product (only products
+    that have a price_selector in products.json).
     """
     logger.info("Stock check started")
 
@@ -85,6 +108,13 @@ def run_check(config_path, data_path, webhook_url, problems_path):
         logger.warning("Problem counts could not be read. Starting them again from 0")
         problem_counts = {}
 
+    # Same idea for prices: {product name: last price}. If the file is broken we start
+    # again, the only cost is that the next round can't compare (so no price alert once).
+    price_data = storage.load_stock_data(prices_path)
+    if price_data is None:
+        logger.warning("Saved prices could not be read. Starting them again")
+        price_data = {}
+
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
         if not config.is_valid_product(product):
@@ -103,7 +133,10 @@ def run_check(config_path, data_path, webhook_url, problems_path):
         logger.info("Checking %s", name)
         logger.debug("URL: %s", url)
 
-        result = check_product(url, selectors, in_stock_text, out_of_stock_text)
+        # .get() returns None when the product has no "price_selector" (it's optional)
+        price_selectors = product.get("price_selector")
+
+        result = check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors)
 
         # problem_reason stays None when everything went fine
         problem_reason = None
@@ -121,6 +154,9 @@ def run_check(config_path, data_path, webhook_url, problems_path):
                 stock_data[name] = current_status
             else:
                 problem_reason = "the button or its text was not recognized (result UNKNOWN)"
+
+            if price_selectors:
+                check_price(name, url, result["price"], price_data, webhook_url)
         else:
             # One product failing is not fatal: we log it and move on to the next one
             logger.warning("Check failed for %s: %s", name, result["error"])
@@ -147,8 +183,39 @@ def run_check(config_path, data_path, webhook_url, problems_path):
     if storage.save_stock_data(data_path, stock_data):
         logger.debug("Stock data saved to %s", data_path)
     storage.save_stock_data(problems_path, problem_counts)
+    storage.save_stock_data(prices_path, price_data)
 
     logger.info("Stock check finished")
+
+def check_price(name, url, current_price, price_data, webhook_url):
+    """
+    Handles the price of one product: logs it, compares it with the last one saved,
+    sends a Discord alert if it dropped, and remembers the new price.
+
+    price_data is the dictionary {product name: last price}. Changing it here also
+    changes it for run_check (it's the same dictionary, not a copy), which saves it at the end.
+    """
+    if current_price is None:
+        # The price element wasn't found or had no number. We keep the old price saved,
+        # so a temporary problem doesn't make the next real price look like a "drop".
+        logger.warning("Price not found for %s. Run --inspect to check price_selector", name)
+        return
+
+    previous_price = price_data.get(name)
+    logger.info("%s price: %s", name, prices.format_price(current_price))
+
+    if has_price_dropped(previous_price, current_price):
+        logger.info(
+            "PRICE DROP: %s from %s to %s",
+            name, prices.format_price(previous_price), prices.format_price(current_price),
+        )
+        if webhook_url:
+            notify.send_discord_notification(
+                webhook_url,
+                notify.build_price_drop_message(name, previous_price, current_price, url),
+            )
+
+    price_data[name] = current_price
 
 def run_watch(check_once, interval_seconds, sleep=time.sleep, max_rounds=None):
     """

@@ -5,9 +5,9 @@ from soupsieve import SelectorSyntaxError
 
 # "from src import fetching" lets us write fetching.fetch_page(...): you can see
 # which file each function comes from, and tests can swap fetch_page in ONE place.
-from src import config, detection, fetching
+from src import config, detection, fetching, prices
 
-def inspect_html(html, selectors, in_stock_text, out_of_stock_text):
+def inspect_html(html, selectors, in_stock_text, out_of_stock_text, price_selectors=None):
     """
     Collects everything the monitor "sees" on a page, to help you fix a product's settings.
     Returns a dictionary (named values) with:
@@ -15,6 +15,8 @@ def inspect_html(html, selectors, in_stock_text, out_of_stock_text):
     - "used_text": the text the real check uses (from the first selector that found something)
     - "in_matches" / "out_matches": which of your phrases matched that text
     - "status": the final answer (IN_STOCK, OUT_OF_STOCK or UNKNOWN)
+    - "price_text" / "price": only if the product has a price_selector. The text found
+      by the price selector and the number read from it (None when not found)
     """
     soup = BeautifulSoup(html, "html.parser")
 
@@ -45,13 +47,21 @@ def inspect_html(html, selectors, in_stock_text, out_of_stock_text):
             used_text, in_stock_text, out_of_stock_text
         )
 
-    return {
+    report = {
         "selectors": selector_results,
         "used_text": used_text,
         "in_matches": in_matches,
         "out_matches": out_matches,
         "status": detection.is_in_stock(used_text, in_stock_text, out_of_stock_text),
     }
+
+    if price_selectors:
+        # Again the same functions the real check uses
+        price_text = detection.extract_element_text(html, price_selectors)
+        report["price_text"] = price_text
+        report["price"] = prices.parse_price(price_text)
+
+    return report
 
 def format_inspection(name, url, report):
     """
@@ -80,6 +90,15 @@ def format_inspection(name, url, report):
     lines.append("Matched in-stock phrases: " + (", ".join(sorted(report["in_matches"])) or "(none)"))
     lines.append("Matched out-of-stock phrases: " + (", ".join(sorted(report["out_matches"])) or "(none)"))
     lines.append(f"Result: {report['status']}")
+
+    # "in report" asks whether the dictionary HAS that key: only products with a price_selector
+    if "price_text" in report:
+        if report["price_text"] is None:
+            lines.append("Price: no price_selector found anything")
+        elif report["price"] is None:
+            lines.append(f'Price: found "{report["price_text"]}", but it contains no number')
+        else:
+            lines.append(f'Price: "{report["price_text"]}" -> {prices.format_price(report["price"])}')
 
     # Hints for the three usual problems
     if report["used_text"] is None:
@@ -127,5 +146,6 @@ def run_inspect(config_path):
             product["stock_selector"],
             product["in_stock_text"],
             product["out_of_stock_text"],
+            product.get("price_selector"), # None if this product has no price_selector
         )
         print(format_inspection(product["name"], product["url"], report))

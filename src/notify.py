@@ -1,11 +1,21 @@
 """Discord messages: the texts we send and the function that sends them."""
 import httpx
 
+from src import prices
 from src.log_setup import logger
 
 def build_restock_message(name, url):
     # The text that will appear in Discord. "\n" is a line break.
     return f"🟢 **{name}** is back in stock!\n{url}"
+
+def build_price_drop_message(name, old_price, new_price, url):
+    # How much cheaper, as a percentage: from 40.00 to 30.00 is 25% less.
+    # :.0f writes the number with 0 decimals (24.7 -> "25")
+    percent = (old_price - new_price) / old_price * 100
+    return (
+        f"🔻 **{name}** is cheaper: {prices.format_price(old_price)} -> "
+        f"{prices.format_price(new_price)} ({percent:.0f}% less)\n{url}"
+    )
 
 def build_problem_message(name, count, reason):
     return (

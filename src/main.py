@@ -110,6 +110,7 @@ def main():
     config_path = project_root / "config" / "products.json"
     data_path = project_root / "data" / "stock_data.json"
     problems_path = project_root / "data" / "problem_counts.json"
+    prices_path = project_root / "data" / "prices.json"
 
     if args.inspect:
         inspection.run_inspect(config_path)
@@ -117,15 +118,15 @@ def main():
 
     if not args.watch:
         # Without --watch: check once and finish, like before
-        monitor.run_check(config_path, data_path, webhook_url, problems_path)
+        monitor.run_check(config_path, data_path, webhook_url, problems_path, prices_path)
         return
 
     logger.info("Watching products every %d minutes. Press Ctrl+C to stop", args.interval)
     try:
         # lambda creates a tiny function without a name. run_watch calls it every round,
-        # and it runs run_check with our four values.
+        # and it runs run_check with our five values.
         monitor.run_watch(
-            lambda: monitor.run_check(config_path, data_path, webhook_url, problems_path),
+            lambda: monitor.run_check(config_path, data_path, webhook_url, problems_path, prices_path),
             args.interval * 60, # minutes -> seconds, because time.sleep counts in seconds
         )
     except KeyboardInterrupt:

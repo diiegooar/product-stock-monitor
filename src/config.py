@@ -66,6 +66,15 @@ def is_valid_product(product):
     ):
         return False
 
+    # price_selector is OPTIONAL: a product without it simply has no price tracking.
+    # But if you do write it, it must be a non-empty list of non-empty texts, like stock_selector.
+    if "price_selector" in product:
+        price_selector = product["price_selector"]
+        if not (isinstance(price_selector, list) and len(price_selector) > 0):
+            return False
+        if not all(isinstance(selector, str) and selector.strip() != "" for selector in price_selector):
+            return False
+
     return True
 
 def load_env_file(env_path):

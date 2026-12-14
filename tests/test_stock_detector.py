@@ -68,6 +68,7 @@ def test_check_product_returns_stock_status(monkeypatch):
 
     assert result == {
         "status": IN_STOCK,
+        "price": None, # no price_selector given, so no price
         "error": None,
     }
 
@@ -106,6 +107,7 @@ def test_check_product_uses_fallback_selector(monkeypatch):
 
     assert result == {
         "status": IN_STOCK,
+        "price": None,
         "error": None,
     }
 
@@ -950,7 +952,7 @@ def test_run_check_sends_notification_on_restock(tmp_path, monkeypatch):
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json")
+    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json", tmp_path / "prices.json")
 
     assert len(sent) == 1
     assert "Pokemon Box" in sent[0]
@@ -969,7 +971,7 @@ def test_run_check_no_notification_when_still_out_of_stock(tmp_path, monkeypatch
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json")
+    run_check(config_path, data_path, FAKE_WEBHOOK, tmp_path / "problems.json", tmp_path / "prices.json")
 
     assert sent == []
 
@@ -985,7 +987,7 @@ def test_run_check_without_webhook_does_not_send(tmp_path, monkeypatch):
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, "", tmp_path / "problems.json") # "" = no webhook configured
+    run_check(config_path, data_path, "", tmp_path / "problems.json", tmp_path / "prices.json") # "" = no webhook configured
 
     assert sent == []
 
@@ -1136,7 +1138,7 @@ def run_rounds(tmp_path, monkeypatch, page, rounds, sent):
         lambda webhook_url, message: sent.append(message),
     )
     for _ in range(rounds): # "_" because we don't need the round number
-        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path, tmp_path / "prices.json")
     return problems_path
 
 def test_warning_sent_once_after_repeated_unknown(tmp_path, monkeypatch):
@@ -1185,7 +1187,7 @@ def test_download_failures_count_as_problems(tmp_path, monkeypatch):
     )
 
     for _ in range(PROBLEM_ALERT_AFTER):
-        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+        run_check(config_path, data_path, FAKE_WEBHOOK, problems_path, tmp_path / "prices.json")
 
     assert len(sent) == 1
     assert "could not be downloaded" in sent[0]
@@ -1204,7 +1206,7 @@ def test_broken_problem_file_does_not_stop_the_check(tmp_path, monkeypatch):
         lambda webhook_url, message: sent.append(message),
     )
 
-    run_check(config_path, data_path, FAKE_WEBHOOK, problems_path)
+    run_check(config_path, data_path, FAKE_WEBHOOK, problems_path, tmp_path / "prices.json")
 
     assert len(sent) == 1 # the restock was still detected and announced
     assert json.loads(problems_path.read_text(encoding="utf-8")) == {} # file repaired

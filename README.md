@@ -9,6 +9,9 @@ HOW TO USE
 All commands are run from the project folder, in PowerShell.
 
 1. Products to watch: edit config/products.json (name, url, CSS selectors and the button texts).
+   Optional: add "price_selector" to also watch the price. You get a Discord message
+   when it goes down. It works like stock_selector (a list, the first one found is used):
+       "price_selector": [".product-price", "span.price"]
 2. Check what the monitor sees on each product page (which selector finds the button,
    its text and which phrases match). It saves nothing and sends no messages:
    .\.venv\Scripts\python.exe -m src.main --inspect
@@ -35,6 +38,7 @@ src/main.py         start of the program: command-line options and main()
 src/monitor.py      one round of checking all products, the watch loop, problem counting
 src/fetching.py     downloading product pages
 src/detection.py    finding the buy button and deciding IN_STOCK / OUT_OF_STOCK / UNKNOWN
+src/prices.py       reading the price on a page and turning "1.299,99 €" into 1299.99
 src/inspection.py   the --inspect report
 src/notify.py       Discord messages
 src/config.py       reading config/products.json and .env
