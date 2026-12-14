@@ -1,0 +1,48 @@
+"""Discord messages: the texts we send and the function that sends them."""
+import httpx
+
+from src.log_setup import logger
+
+def build_restock_message(name, url):
+    # The text that will appear in Discord. "\n" is a line break.
+    return f"🟢 **{name}** is back in stock!\n{url}"
+
+def build_problem_message(name, count, reason):
+    return (
+        f"⚠️ **{name}** could not be read for {count} checks in a row.\n"
+        f"Last problem: {reason}\n"
+        f"Run `python -m src.main --inspect` to see what the monitor sees on the page."
+    )
+
+def build_recovered_message(name):
+    return f"✅ **{name}** can be read again. Monitoring is back to normal."
+
+def send_discord_notification(webhook_url, message):
+    """
+    Sends a message to a Discord channel through a "webhook".
+
+    A webhook is a special secret link Discord gives you. Sending data to it
+    (an HTTP POST request, the same kind a browser sends when you submit a form)
+    makes the message appear in your channel.
+
+    - json={"content": message}: Discord expects the text under the name "content"
+    - returns True if Discord accepted it, False if something went wrong.
+      A failed notification must never stop the stock check, so we log it instead of crashing.
+    """
+    try:
+        response = httpx.post(webhook_url, json={"content": message}, timeout=10)
+        response.raise_for_status()
+        return True
+    except httpx.HTTPStatusError as error:
+        # Discord answered, but with an error code (e.g. 404 = the webhook was deleted).
+        # We log only the code: the full error text contains the secret webhook link,
+        # and we don't want that written into the log file.
+        logger.warning(
+            "Could not send Discord notification: Discord answered %s",
+            error.response.status_code,
+        )
+        return False
+    except httpx.HTTPError as error:
+        # We never reached Discord (no internet, timeout...). Again, no link in the log.
+        logger.warning("Could not send Discord notification: %s", type(error).__name__)
+        return False

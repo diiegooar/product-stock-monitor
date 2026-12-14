@@ -2,41 +2,38 @@ import json
 import logging
 import os
 
-from src.main import (
-    check_product, 
-    is_valid_product,
-    load_products,
-    has_restocked,
-    load_stock_data,
-    save_stock_data,
+# Each function is imported from the file it now lives in
+from src.config import is_valid_product, load_products, load_env_file
+from src.detection import (
     extract_element_text,
     is_in_stock,
     detect_stock_from_html,
-    fetch_page,
     normalize_text,
     contains_phrase,
-    setup_logging,
-    logger,
-    load_env_file,
-    build_restock_message,
-    send_discord_notification,
-    run_check,
-    run_watch,
     find_matching_phrases,
-    inspect_html,
-    format_inspection,
-    run_inspect,
-    track_problem,
-    build_problem_message,
-    build_recovered_message,
-    PROBLEM_ALERT_AFTER,
-    parse_args,
-    DEFAULT_INTERVAL_MINUTES,
-    DEFAULT_HEADERS,
     IN_STOCK,
-    OUT_OF_STOCK, 
+    OUT_OF_STOCK,
     UNKNOWN,
 )
+from src.fetching import fetch_page, DEFAULT_HEADERS
+from src.inspection import inspect_html, format_inspection, run_inspect
+from src.log_setup import setup_logging, logger
+from src.main import parse_args, DEFAULT_INTERVAL_MINUTES
+from src.monitor import (
+    check_product,
+    has_restocked,
+    run_check,
+    run_watch,
+    track_problem,
+    PROBLEM_ALERT_AFTER,
+)
+from src.notify import (
+    build_restock_message,
+    build_problem_message,
+    build_recovered_message,
+    send_discord_notification,
+)
+from src.storage import load_stock_data, save_stock_data
 from pathlib import Path
 import httpx
 import pytest
@@ -59,7 +56,7 @@ def test_check_product_returns_stock_status(monkeypatch):
     html = '<p class="stock in-stock">En stock</p>'
 
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: html,
     )
 
@@ -79,7 +76,7 @@ def test_check_product_handles_http_failure(monkeypatch):
         raise httpx.ConnectError("Connection failed")
 
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         fail_fetch,
     )
 
@@ -96,7 +93,7 @@ def test_check_product_uses_fallback_selector(monkeypatch):
     html = '<button class="buy-button">Add to cart</button>'
 
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: html,
     )
 
@@ -608,7 +605,7 @@ def make_fake_get(status_code, text, calls):
 
 def test_fetch_page_sends_browser_headers(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, "<html></html>", calls))
+    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, "<html></html>", calls))
 
     fetch_page("https://example.com")
 
@@ -619,7 +616,7 @@ def test_fetch_page_sends_browser_headers(monkeypatch):
 
 def test_fetch_page_follows_redirects_and_uses_timeout(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, "<html></html>", calls))
+    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, "<html></html>", calls))
 
     fetch_page("https://example.com")
 
@@ -628,19 +625,19 @@ def test_fetch_page_follows_redirects_and_uses_timeout(monkeypatch):
 
 def test_fetch_page_returns_html(monkeypatch):
     html = '<button class="buy-button">Add to cart</button>'
-    monkeypatch.setattr("src.main.httpx.get", make_fake_get(200, html, []))
+    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(200, html, []))
 
     assert fetch_page("https://example.com") == html
 
 def test_fetch_page_raises_on_blocked_request(monkeypatch):
-    monkeypatch.setattr("src.main.httpx.get", make_fake_get(403, "Forbidden", []))
+    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(403, "Forbidden", []))
 
     with pytest.raises(httpx.HTTPStatusError):
         fetch_page("https://example.com")
 
 def test_check_product_reports_blocked_request(monkeypatch):
     # End to end: a 403 from the shop becomes an error result, not a crash
-    monkeypatch.setattr("src.main.httpx.get", make_fake_get(403, "Forbidden", []))
+    monkeypatch.setattr("src.fetching.httpx.get", make_fake_get(403, "Forbidden", []))
 
     result = check_product("https://example.com", [".buy-button"], ["Add to cart"], ["Sold out"])
 
@@ -811,7 +808,7 @@ def test_build_restock_message_has_name_and_url():
 
 def test_send_discord_notification_posts_message(monkeypatch):
     calls = []
-    monkeypatch.setattr("src.main.httpx.post", make_fake_post(204, calls))
+    monkeypatch.setattr("src.notify.httpx.post", make_fake_post(204, calls))
 
     result = send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
 
@@ -820,7 +817,7 @@ def test_send_discord_notification_posts_message(monkeypatch):
     assert calls[0]["json"] == {"content": "Back in stock!"}
 
 def test_send_discord_notification_failure_returns_false(monkeypatch, caplog):
-    monkeypatch.setattr("src.main.httpx.post", make_fake_post(404, []))
+    monkeypatch.setattr("src.notify.httpx.post", make_fake_post(404, []))
 
     result = send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
 
@@ -828,7 +825,7 @@ def test_send_discord_notification_failure_returns_false(monkeypatch, caplog):
     assert any(record.levelno == logging.WARNING for record in caplog.records)
 
 def test_send_discord_notification_never_logs_the_secret_link(monkeypatch, caplog):
-    monkeypatch.setattr("src.main.httpx.post", make_fake_post(404, []))
+    monkeypatch.setattr("src.notify.httpx.post", make_fake_post(404, []))
 
     send_discord_notification(FAKE_WEBHOOK, "Back in stock!")
 
@@ -837,7 +834,7 @@ def test_send_discord_notification_never_logs_the_secret_link(monkeypatch, caplo
 def test_send_discord_notification_handles_no_connection(monkeypatch):
     def fail_post(url, **kwargs):
         raise httpx.ConnectError("No internet")
-    monkeypatch.setattr("src.main.httpx.post", fail_post)
+    monkeypatch.setattr("src.notify.httpx.post", fail_post)
 
     assert send_discord_notification(FAKE_WEBHOOK, "Back in stock!") is False
 
@@ -944,12 +941,12 @@ def write_test_setup(tmp_path, previous_status):
 def test_run_check_sends_notification_on_restock(tmp_path, monkeypatch):
     config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: '<button class="buy-button">Añadir al carrito</button>',
     )
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
@@ -963,12 +960,12 @@ def test_run_check_sends_notification_on_restock(tmp_path, monkeypatch):
 def test_run_check_no_notification_when_still_out_of_stock(tmp_path, monkeypatch):
     config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: '<button class="buy-button">Agotado</button>',
     )
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
@@ -979,12 +976,12 @@ def test_run_check_no_notification_when_still_out_of_stock(tmp_path, monkeypatch
 def test_run_check_without_webhook_does_not_send(tmp_path, monkeypatch):
     config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: '<button class="buy-button">Añadir al carrito</button>',
     )
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
@@ -1066,10 +1063,10 @@ def test_format_inspection_hint_when_text_not_in_lists():
 
 def test_run_inspect_prints_report_and_changes_nothing(tmp_path, monkeypatch, capsys):
     config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
-    monkeypatch.setattr("src.main.fetch_page", lambda url: BUTTON_WITH_PRICE)
+    monkeypatch.setattr("src.fetching.fetch_page", lambda url: BUTTON_WITH_PRICE)
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
@@ -1088,7 +1085,7 @@ def test_run_inspect_reports_download_failure(tmp_path, monkeypatch, capsys):
 
     def fail_fetch(url):
         raise httpx.ConnectError("No internet")
-    monkeypatch.setattr("src.main.fetch_page", fail_fetch)
+    monkeypatch.setattr("src.fetching.fetch_page", fail_fetch)
 
     run_inspect(config_path)
 
@@ -1133,9 +1130,9 @@ is in neither phrase list, so every check gives UNKNOWN: a problem.
 def run_rounds(tmp_path, monkeypatch, page, rounds, sent):
     config_path, data_path = write_test_setup(tmp_path, OUT_OF_STOCK)
     problems_path = tmp_path / "problems.json"
-    monkeypatch.setattr("src.main.fetch_page", lambda url: page)
+    monkeypatch.setattr("src.fetching.fetch_page", lambda url: page)
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
     for _ in range(rounds): # "_" because we don't need the round number
@@ -1180,10 +1177,10 @@ def test_download_failures_count_as_problems(tmp_path, monkeypatch):
 
     def fail_fetch(url):
         raise httpx.ConnectError("No internet")
-    monkeypatch.setattr("src.main.fetch_page", fail_fetch)
+    monkeypatch.setattr("src.fetching.fetch_page", fail_fetch)
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
@@ -1198,12 +1195,12 @@ def test_broken_problem_file_does_not_stop_the_check(tmp_path, monkeypatch):
     problems_path = tmp_path / "problems.json"
     problems_path.write_text("{ broken", encoding="utf-8")
     monkeypatch.setattr(
-        "src.main.fetch_page",
+        "src.fetching.fetch_page",
         lambda url: '<button class="buy-button">Añadir al carrito</button>',
     )
     sent = []
     monkeypatch.setattr(
-        "src.main.send_discord_notification",
+        "src.notify.send_discord_notification",
         lambda webhook_url, message: sent.append(message),
     )
 
