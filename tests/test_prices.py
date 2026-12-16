@@ -118,7 +118,7 @@ def test_check_product_returns_price(monkeypatch):
 
     result = check_product("https://example.com", [".buy-button"], ["Add to cart"], ["Sold out"], [".price"])
 
-    assert result == {"status": IN_STOCK, "price": 29.99, "error": None}
+    assert result == {"status": IN_STOCK, "price": 29.99, "error": None, "refused": None}
 
 @pytest.mark.parametrize("previous, current, expected", [
     (40.0, 30.0, True),    # cheaper: alert

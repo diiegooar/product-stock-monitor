@@ -12,6 +12,7 @@ config/shops.json
 # Generated stock data
 data/stock_data.json
 data/problem_counts.json
+data/backoff.json
 data/prices.json
 
 # Log files

@@ -53,6 +53,9 @@ INFO     Next check in 10 minutes
   wrong. It never saves anything or sends messages, so it's safe for setting up products.
 - **Flexible text matching**: ignores capital letters and extra spaces, matches whole words
   only, and lets the more specific phrase win (`No disponible` beats `Disponible`).
+- **Polite back-off**: when a shop answers "too many requests" (429), "access refused" (403)
+  or "unavailable" (503), all its products are paused for 15 minutes, doubling each time it
+  happens again (up to 4 hours), and longer if the shop asks for it (`Retry-After`).
 - **Problem alerts**: if a product can't be read several checks in a row (the page changed,
   the shop is down...), you get one warning, and a second message when it works again.
 - **Clear configuration errors**: a mistake in `products.json` is explained in words, for
@@ -70,15 +73,17 @@ For every product in `config/products.json`, one check does this:
 
 1. **Decide the settings**: the product's own selectors if it has them, else the shop
    profile for its website in `config/shops.json`, else automatic mode.
-2. **Download** the page with browser-like headers (`httpx`), or, with
+2. **Skip it** if its website asked us to slow down recently (see `data/backoff.json`).
+3. **Download** the page with browser-like headers (`httpx`), or, with
    `"use_browser": true`, open it in a hidden browser and let its JavaScript run (Playwright).
-3. **Read the status**: `IN_STOCK`, `OUT_OF_STOCK`, or `UNKNOWN` when it can't tell.
+   If the shop answers "slow down" (429, 403, 503), pause every product of that website.
+4. **Read the status**: `IN_STOCK`, `OUT_OF_STOCK`, or `UNKNOWN` when it can't tell.
    - *Automatic mode*: from the page's schema.org product data (`"availability": "https://schema.org/InStock"`).
    - *Selectors*: find the buy button with the first CSS selector that matches
      (`BeautifulSoup`) and compare its text with your phrases.
-4. **Compare with the last check** (saved in `data/`). `OUT_OF_STOCK` → `IN_STOCK` means
+5. **Compare with the last check** (saved in `data/`). `OUT_OF_STOCK` → `IN_STOCK` means
    a restock, so a Discord message is sent.
-5. **Read the price** (from the product data, or a `price_selector`) and alert if it went down.
+6. **Read the price** (from the product data, or a `price_selector`) and alert if it went down.
 
 ## Getting started
 
@@ -225,6 +230,7 @@ src/
 ├── browser.py      reading JavaScript pages with a locked-down hidden browser
 ├── detection.py    finding the button and deciding IN_STOCK / OUT_OF_STOCK / UNKNOWN
 ├── structured_data.py  automatic mode: reading the page's schema.org product data
+├── backoff.py      pausing a website that asks us to slow down
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
@@ -296,12 +302,12 @@ The full list, what you should do yourself, and the known limitations are in [SE
   click, or scrolling before showing the button are not supported.
 - **Bot protection**: some shops block automated requests (for example with Cloudflare).
   The monitor does not try to get around these protections.
-- **Be gentle with shops**: the minimum interval is 2 minutes on purpose. Only monitor
-  sites that allow it, and check their terms of use.
+- **Be gentle with shops**: the minimum interval is 2 minutes on purpose, and a shop that
+  says "slow down" is left alone for a while. Only monitor sites that allow it, and check
+  their terms of use.
 
 ## Possible next steps
 
 - Keep a CSV history of prices and stock, to see changes over time
-- Wait longer when a shop answers "too many requests" (HTTP 429)
 - An `"enabled"` flag to pause a product without deleting it
 - Start automatically with Windows (Task Scheduler)

@@ -3,7 +3,7 @@ import time
 
 import httpx
 
-from src import config, detection, fetching, notify, prices, storage, structured_data
+from src import backoff, config, detection, fetching, notify, prices, storage, structured_data
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -48,16 +48,21 @@ def check_product(url, selectors, in_stock_text, out_of_stock_text, price_select
       data inside the page (structured_data.py). A price_selector, if given, still wins.
     The "=None" is a default value, used when the caller doesn't pass that argument.
     use_browser=True downloads the page with the hidden browser (for JavaScript pages).
+    The result's "refused" is the ShopRefusedError when the shop said "slow down"
+    (so run_check can pause that website), and None otherwise.
     """
     try:
         html = fetching.get_html(url, use_browser)
     # A tuple (A, B) after "except" catches either kind of error:
     # httpx errors from a normal download, or our own FetchError (page too big, browser problem)
     except (httpx.HTTPError, fetching.FetchError) as error:
+        # isinstance checks which KIND of error it is. ShopRefusedError is a FetchError too,
+        # so it was caught above; here we just note it separately.
         return {
             "status": None,
             "price": None,
             "error": str(error),
+            "refused": error if isinstance(error, fetching.ShopRefusedError) else None,
         }
 
     if selectors:
@@ -72,6 +77,7 @@ def check_product(url, selectors, in_stock_text, out_of_stock_text, price_select
         "status": status,
         "price": price,
         "error": None,
+        "refused": None,
     }
 
 def has_price_dropped(previous_price, current_price):
@@ -83,7 +89,7 @@ def has_price_dropped(previous_price, current_price):
         return False
     return current_price < previous_price
 
-def run_check(config_path, data_path, webhook_url, problems_path, prices_path, shops_path=None):
+def run_check(config_path, data_path, webhook_url, problems_path, prices_path, shops_path=None, backoff_path=None):
     """
     ONE round of checking: read the product list, check every product once,
     send alerts for restocks and save the results. In watch mode this function
@@ -97,6 +103,8 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
     each product has had, so the count survives when you restart the program.
     prices_path is the file with the last price seen for each product (only products
     that have a price_selector in products.json).
+    backoff_path is the file with the websites that asked us to slow down (see backoff.py).
+    None = remember them only during this round.
     """
     logger.info("Stock check started")
 
@@ -132,6 +140,12 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
         logger.warning("Saved prices could not be read. Starting them again")
         price_data = {}
 
+    # {website: {"strikes": ..., "until": ...}} for websites that asked us to slow down
+    backoff_data = storage.load_stock_data(backoff_path) if backoff_path else {}
+    if backoff_data is None:
+        logger.warning("Saved back-off pauses could not be read. Starting them again")
+        backoff_data = {}
+
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
         problem = config.find_product_problem(product)
@@ -152,6 +166,17 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
 
         previous_status = stock_data.get(name)
 
+        # Is this website paused because it asked us to slow down? Then we don't visit it.
+        # Nothing is changed for the product: its status, price and problem count stay as they were.
+        website = backoff.website_of(url)
+        pause_end = backoff.paused_until(backoff_data, website, backoff.now_utc())
+        if pause_end:
+            logger.info(
+                "Skipping %s: %s asked us to slow down. Next try after %s",
+                name, website, backoff.local_time(pause_end),
+            )
+            continue
+
         logger.info("Checking %s", name)
         logger.debug("URL: %s | settings from: %s", url, settings["source"])
 
@@ -169,6 +194,18 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
 
         # problem_reason stays None when everything went fine
         problem_reason = None
+
+        # The shop said "slow down": pause the whole website, longer each time it happens.
+        # Any other answer means the website talked to us normally: forget its strikes.
+        refused = result["refused"]
+        if refused:
+            pause_end = backoff.record_refusal(backoff_data, website, refused.retry_after, backoff.now_utc())
+            logger.warning(
+                "%s answered %d. Pausing all its products until %s",
+                website, refused.status_code, backoff.local_time(pause_end),
+            )
+        elif result["error"] is None and backoff.record_success(backoff_data, website):
+            logger.info("%s answers normally again", website)
 
         if result["error"] is None:
             current_status = result["status"]
@@ -221,6 +258,8 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
         logger.debug("Stock data saved to %s", data_path)
     storage.save_stock_data(problems_path, problem_counts)
     storage.save_stock_data(prices_path, price_data)
+    if backoff_path:
+        storage.save_stock_data(backoff_path, backoff_data)
 
     logger.info("Stock check finished")
 

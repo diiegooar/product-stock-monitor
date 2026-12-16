@@ -16,7 +16,7 @@ from src.detection import (
     OUT_OF_STOCK,
     UNKNOWN,
 )
-from src.fetching import fetch_page, DEFAULT_HEADERS
+from src.fetching import fetch_page, DEFAULT_HEADERS, ShopRefusedError
 from src.inspection import inspect_html, format_inspection, run_inspect
 from src.log_setup import setup_logging, logger
 from src.main import parse_args, DEFAULT_INTERVAL_MINUTES
@@ -71,6 +71,7 @@ def test_check_product_returns_stock_status(monkeypatch):
         "status": IN_STOCK,
         "price": None, # no price_selector given, so no price
         "error": None,
+        "refused": None, # the shop didn't ask us to slow down
     }
 
 def test_check_product_handles_http_failure(monkeypatch):
@@ -110,6 +111,7 @@ def test_check_product_uses_fallback_selector(monkeypatch):
         "status": IN_STOCK,
         "price": None,
         "error": None,
+        "refused": None,
     }
 
 def test_valid_product():
@@ -641,11 +643,19 @@ def test_fetch_page_returns_html(monkeypatch):
 
     assert fetch_page("https://example.com") == html
 
-def test_fetch_page_raises_on_blocked_request(monkeypatch):
-    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(403, "Forbidden", []))
+def test_fetch_page_raises_on_error_page(monkeypatch):
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(404, "Not found", []))
 
     with pytest.raises(httpx.HTTPStatusError):
         fetch_page("https://example.com")
+
+def test_fetch_page_raises_shop_refused_on_blocked_request(monkeypatch):
+    # 403 means "go away": it gets its own error so the monitor can pause the website
+    monkeypatch.setattr("src.fetching.httpx.stream", make_fake_get(403, "Forbidden", []))
+
+    with pytest.raises(ShopRefusedError) as caught:
+        fetch_page("https://example.com")
+    assert caught.value.status_code == 403
 
 def test_check_product_reports_blocked_request(monkeypatch):
     # End to end: a 403 from the shop becomes an error result, not a crash

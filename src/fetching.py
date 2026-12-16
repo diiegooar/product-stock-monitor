@@ -4,6 +4,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from src import backoff
+
 # HTTP headers sent with every request so the shop sees a normal browser, not a script.
 # - User-Agent: identifies the "browser". httpx's default ("python-httpx/x.y") is often blocked.
 # - Accept: says we want an HTML page.
@@ -50,6 +52,22 @@ class BrowserFetchError(FetchError):
 
 class UnsafeAddressError(FetchError):
     """A page tried to send us to a device on your local network."""
+
+class ShopRefusedError(FetchError):
+    """
+    The shop answered "slow down" or "go away" (429, 403 or 503, see backoff.py).
+    It remembers the code and the shop's Retry-After header, so the monitor can decide
+    how long to leave that website alone.
+
+    __init__ runs when the error is created: ShopRefusedError(429, "120").
+    super().__init__(message) passes the readable message to Exception, so str(error)
+    still gives a normal sentence, like every other error.
+    """
+    def __init__(self, status_code, retry_after=None):
+        meaning = backoff.SLOW_DOWN_CODES.get(status_code, "refused")
+        super().__init__(f"the shop answered {status_code} ({meaning})")
+        self.status_code = status_code
+        self.retry_after = retry_after # the header's text, or None
 
 def is_local_address(host):
     """
@@ -119,6 +137,10 @@ def download_once(url):
             # next_request is the request httpx WOULD send next. It already turns a short
             # "Location: /new-page" into a full address, using the current page's address.
             return None, str(response.next_request.url)
+
+        # "Slow down" answers get their own error, so the monitor can pause this website
+        if response.status_code in backoff.SLOW_DOWN_CODES:
+            raise ShopRefusedError(response.status_code, response.headers.get("Retry-After"))
 
         response.raise_for_status()
 

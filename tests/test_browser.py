@@ -156,6 +156,14 @@ def test_browser_reports_error_pages(real_browser, local_site):
     with pytest.raises(fetching.BrowserFetchError, match="404"):
         fetch_page_with_browser(local_site.url("/does-not-exist"))
 
+def test_browser_reports_slow_down_answers(real_browser, local_site):
+    # A shop that says "too many requests" in the browser must pause its website too
+    local_site.add_page("/busy", b"Too many requests", status=429, headers={"Retry-After": "120"})
+
+    with pytest.raises(fetching.ShopRefusedError) as caught:
+        fetch_page_with_browser(local_site.url("/busy"))
+    assert (caught.value.status_code, caught.value.retry_after) == (429, "120")
+
 def test_browser_refuses_downloads(real_browser, local_site):
     # A page that is really a file download ("attachment") must not be saved anywhere
     local_site.add_page(
@@ -215,4 +223,4 @@ def test_check_product_with_browser_end_to_end(real_browser, local_site):
         [".price"], use_browser=True,
     )
 
-    assert result == {"status": IN_STOCK, "price": 29.99, "error": None}
+    assert result == {"status": IN_STOCK, "price": 29.99, "error": None, "refused": None}

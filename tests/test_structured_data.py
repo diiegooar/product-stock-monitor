@@ -204,7 +204,7 @@ def test_check_product_in_automatic_mode(monkeypatch):
 
     result = check_product(PAGE_URL, None, None, None)
 
-    assert result == {"status": IN_STOCK, "price": 64.99, "error": None}
+    assert result == {"status": IN_STOCK, "price": 64.99, "error": None, "refused": None}
 
 def test_price_selector_wins_over_product_data(monkeypatch):
     html = page_with_json_ld(product()).replace("<h1>Box</h1>", '<span class="price">59,99 €</span>')

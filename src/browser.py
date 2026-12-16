@@ -19,7 +19,7 @@ A real browser is built for exactly that, but we still lock it down as much as w
 """
 from urllib.parse import urljoin, urlsplit
 
-from src import fetching
+from src import backoff, fetching
 from src.log_setup import logger
 
 # Time limits, in milliseconds (Playwright counts in ms: 30_000 ms = 30 seconds).
@@ -152,6 +152,9 @@ def fetch_page_with_browser(url):
                 response = page.goto(url, wait_until="domcontentloaded", timeout=PAGE_TIMEOUT_MS)
                 if response is None:
                     raise fetching.BrowserFetchError("the browser received no page")
+                if response.status in backoff.SLOW_DOWN_CODES:
+                    # Playwright gives header names in lowercase
+                    raise fetching.ShopRefusedError(response.status, response.headers.get("retry-after"))
                 if response.status >= 400:
                     raise fetching.BrowserFetchError(f"the shop answered with error {response.status}")
 
