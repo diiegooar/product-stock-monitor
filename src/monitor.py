@@ -164,6 +164,13 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
         url = settings["url"]
         automatic = settings["mode"] == "automatic"
 
+        # "enabled": false pauses a product without deleting it. Nothing is downloaded and
+        # nothing saved about it changes, so when you turn it back on it continues where it was.
+        # .get("enabled", True): a product that doesn't say is enabled.
+        if not settings.get("enabled", True):
+            logger.info("Skipping %s: paused (\"enabled\": false)", name)
+            continue
+
         previous_status = stock_data.get(name)
 
         # Is this website paused because it asked us to slow down? Then we don't visit it.

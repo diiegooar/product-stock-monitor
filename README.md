@@ -41,6 +41,7 @@ INFO     Next check in 10 minutes
   the standard product data (schema.org) that shops add to their pages for Google.
 - **Shop profiles**: for shops that need selectors, write them once per website in
   `shops.json`, with a `{variant}` placeholder for products with versions (languages, sizes).
+- **Pause without deleting**: `"enabled": false` pauses a product, or a whole shop.
 - **Restock alerts**: a Discord message when a product goes from sold out to available.
 - **Price drop alerts**: optional, per product. Prices in Spanish (`1.299,99 €`) and
   English (`$1,299.99`) formats are both understood, and crossed-out old prices
@@ -192,7 +193,11 @@ own fields always win over its shop profile.
 | `price_selector` | product or profile | CSS selectors for the price. Optional with selectors; in automatic mode it replaces the product data's price. |
 | `use_browser` | product or profile | `true` to read the page with the hidden browser, for shops that build pages with JavaScript. Slower (a few seconds per product), so only use it where needed. |
 
+| `enabled` | product or profile | `false` pauses the product (or, in a profile, every product of that shop) without deleting it. Nothing it remembers is lost, so a restock while it was paused is still detected when you turn it back on. `--inspect` still shows paused products. |
+
 `stock_selector`, `in_stock_text` and `out_of_stock_text` go together: all three or none.
+`true` and `false` are written without quotes: `"false"` in quotes is refused, because
+it would look paused but not be.
 
 ### 2. Connect Discord
 
@@ -309,5 +314,4 @@ The full list, what you should do yourself, and the known limitations are in [SE
 ## Possible next steps
 
 - Keep a CSV history of prices and stock, to see changes over time
-- An `"enabled"` flag to pause a product without deleting it
 - Start automatically with Windows (Task Scheduler)

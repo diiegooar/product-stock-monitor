@@ -54,7 +54,9 @@ OPTIONAL_LIST_FIELDS = {
     "price_selector": '[".price"]',
 }
 # Optional on/off switches. In JSON they are written true or false, WITHOUT quotes.
-OPTIONAL_SWITCH_FIELDS = ["use_browser"]
+# - use_browser: read the page with the hidden browser (default false)
+# - enabled: false pauses the product (or every product of a shop) without deleting it (default true)
+OPTIONAL_SWITCH_FIELDS = ["use_browser", "enabled"]
 
 # The settings a shop profile can give (everything except name, url and variant)
 SHOP_FIELDS = list(SELECTOR_FIELDS) + list(OPTIONAL_LIST_FIELDS) + OPTIONAL_SWITCH_FIELDS
@@ -256,7 +258,7 @@ def resolve_product(product, profiles, profile_problems):
 
     settings is a dictionary with: name, url, mode ("selectors" or "automatic"),
     source (where the settings came from, shown by --inspect), and the selector fields,
-    price_selector and use_browser when they apply.
+    price_selector, use_browser and enabled when they apply.
     """
     website = find_shop(product["url"], list(profiles) + list(profile_problems))
     if website in profile_problems:
@@ -278,8 +280,8 @@ def resolve_product(product, profiles, profile_problems):
         if field in selector_source:
             settings[field] = selector_source[field]
 
-    # price_selector and use_browser: the product's own value wins, else the profile's
-    for field in ["price_selector", "use_browser"]:
+    # price_selector and the switches: the product's own value wins, else the profile's
+    for field in ["price_selector"] + OPTIONAL_SWITCH_FIELDS:
         if field in product:
             settings[field] = product[field]
         elif field in profile:

@@ -221,20 +221,24 @@ def run_inspect(config_path, shops_path=None):
             if price_selectors:
                 price_text = prices.extract_price_text(html, price_selectors)
                 price_report = (price_text, prices.parse_price(price_text))
-            print(format_automatic_inspection(name, url, data, use_browser, settings["source"], price_report))
-            continue
+            text = format_automatic_inspection(name, url, data, use_browser, settings["source"], price_report)
+        else:
+            report = inspect_html(
+                html,
+                settings["stock_selector"],
+                settings["in_stock_text"],
+                settings["out_of_stock_text"],
+                price_selectors, # None if there is no price_selector
+            )
+            text = format_inspection(name, url, report, use_browser)
+            # Two extra lines after "Read with:": where the settings came from, and what
+            # automatic mode would say (to spot products that could be made simpler)
+            lines = text.split("\n")
+            lines.insert(3, f"Settings from: {settings['source']}")
+            lines.append(f"Automatic mode would say: {describe_structured_data(data)}")
+            text = "\n".join(lines)
 
-        report = inspect_html(
-            html,
-            settings["stock_selector"],
-            settings["in_stock_text"],
-            settings["out_of_stock_text"],
-            price_selectors, # None if there is no price_selector
-        )
-        text = format_inspection(name, url, report, use_browser)
-        # Two extra lines after "Read with:": where the settings came from, and what
-        # automatic mode would say (to spot products that could be made simpler)
-        lines = text.split("\n")
-        lines.insert(3, f"Settings from: {settings['source']}")
-        lines.append(f"Automatic mode would say: {describe_structured_data(data)}")
-        print("\n".join(lines))
+        # A paused product is still inspected, so you can set it up before turning it on
+        if not settings.get("enabled", True):
+            text += '\nPaused: "enabled" is false, so the monitor skips this product for now.'
+        print(text)
