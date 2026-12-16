@@ -5,7 +5,7 @@ from soupsieve import SelectorSyntaxError
 
 # "from src import fetching" lets us write fetching.fetch_page(...): you can see
 # which file each function comes from, and tests can swap fetch_page in ONE place.
-from src import config, detection, fetching, prices
+from src import config, detection, fetching, prices, structured_data
 
 def inspect_html(html, selectors, in_stock_text, out_of_stock_text, price_selectors=None):
     """
@@ -57,7 +57,7 @@ def inspect_html(html, selectors, in_stock_text, out_of_stock_text, price_select
 
     if price_selectors:
         # Again the same functions the real check uses
-        price_text = detection.extract_element_text(html, price_selectors)
+        price_text = prices.extract_price_text(html, price_selectors)
         report["price_text"] = price_text
         report["price"] = prices.parse_price(price_text)
 
@@ -129,7 +129,57 @@ def format_inspection(name, url, report, used_browser=False):
 
     return "\n".join(lines) # glue the lines together, one per row
 
-def run_inspect(config_path):
+def describe_structured_data(data):
+    """A one-line summary of what automatic mode reads on a page."""
+    if data["source"] is None:
+        return "none"
+    price = prices.format_price(data["price"]) if data["price"] is not None else "no price"
+    return f"{data['status']}, {price} (from the page's {data['source']} product data)"
+
+def format_automatic_inspection(name, url, data, used_browser=False, source="", price_report=None):
+    """
+    The report for a product in AUTOMATIC MODE: what product data the page contains
+    (each offer, its availability and price) and what the monitor concludes from it.
+    price_report: (price text, price) when a price_selector is used instead of the data's price.
+    """
+    method = "hidden browser (use_browser)" if used_browser else "normal download"
+    lines = [f"=== {name} ===", f"URL: {url}", f"Read with: {method}", f"Settings from: {source}"]
+
+    if data["source"] is None:
+        lines.append("Product data found: none")
+        lines.append(f"Result: {detection.UNKNOWN}")
+        hint = (
+            "Hint: this page has no standard product data, so automatic mode can't read it. "
+            "Add stock_selector, in_stock_text and out_of_stock_text to this product "
+            "(or a shop profile for this website in shops.json)."
+        )
+        if not used_browser:
+            hint += ' If the shop builds the page with JavaScript, try "use_browser": true first.'
+        lines.append(hint)
+        return "\n".join(lines)
+
+    lines.append(f"Product data found: {data['source']}, {len(data['offers'])} offer(s)")
+    for number, offer in enumerate(data["offers"][:10], start=1): # [:10] = at most 10 lines
+        price = prices.format_price(offer["price"]) if offer["price"] is not None else "no price"
+        availability = offer["availability"] or "(not given)"
+        lines.append(f'  {number}. availability "{availability}" -> {offer["status"]}, price {price}')
+    lines.append(f"Result: {data['status']}")
+
+    if price_report is not None:
+        price_text, price = price_report
+        shown = prices.format_price(price) if price is not None else "not found"
+        lines.append(f'Price (from price_selector): "{price_text}" -> {shown}')
+    elif data["price"] is not None:
+        lines.append(f"Price: {prices.format_price(data['price'])}")
+
+    if data["status"] == detection.UNKNOWN:
+        lines.append(
+            "Hint: the product data doesn't say clearly whether it can be bought. "
+            "Add selectors to this product (or a shop profile) to read the button instead."
+        )
+    return "\n".join(lines)
+
+def run_inspect(config_path, shops_path=None):
     """
     The --inspect command: downloads each product page once and prints a report.
     It only LOOKS: it doesn't save statuses and never sends Discord messages.
@@ -140,26 +190,51 @@ def run_inspect(config_path):
     products = config.load_products(config_path)
     if products is None:
         return
+    shops = config.load_shops(shops_path)
+    if shops is None:
+        return
+    profiles, profile_problems = shops
 
     for position, product in enumerate(products, start=1):
         print() # an empty line between products
         problem = config.find_product_problem(product)
+        settings = None
+        if not problem:
+            settings, problem = config.resolve_product(product, profiles, profile_problems)
         if problem:
             print(f"=== {config.product_label(product, position)} ===\nInvalid in products.json: {problem}")
             continue
 
-        use_browser = product.get("use_browser", False)
+        name, url = settings["name"], settings["url"]
+        use_browser = settings.get("use_browser", False)
         try:
-            html = fetching.get_html(product["url"], use_browser)
+            html = fetching.get_html(url, use_browser)
         except (httpx.HTTPError, fetching.FetchError) as error:
-            print(f"=== {product['name']} ===\nURL: {product['url']}\nCould not download the page: {error}")
+            print(f"=== {name} ===\nURL: {url}\nCould not download the page: {error}")
+            continue
+
+        data = structured_data.read_structured_data(html, url)
+        price_selectors = settings.get("price_selector")
+
+        if settings["mode"] == "automatic":
+            price_report = None
+            if price_selectors:
+                price_text = prices.extract_price_text(html, price_selectors)
+                price_report = (price_text, prices.parse_price(price_text))
+            print(format_automatic_inspection(name, url, data, use_browser, settings["source"], price_report))
             continue
 
         report = inspect_html(
             html,
-            product["stock_selector"],
-            product["in_stock_text"],
-            product["out_of_stock_text"],
-            product.get("price_selector"), # None if this product has no price_selector
+            settings["stock_selector"],
+            settings["in_stock_text"],
+            settings["out_of_stock_text"],
+            price_selectors, # None if there is no price_selector
         )
-        print(format_inspection(product["name"], product["url"], report, use_browser))
+        text = format_inspection(name, url, report, use_browser)
+        # Two extra lines after "Read with:": where the settings came from, and what
+        # automatic mode would say (to spot products that could be made simpler)
+        lines = text.split("\n")
+        lines.insert(3, f"Settings from: {settings['source']}")
+        lines.append(f"Automatic mode would say: {describe_structured_data(data)}")
+        print("\n".join(lines))

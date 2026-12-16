@@ -10,7 +10,13 @@ IN_STOCK = "IN_STOCK"
 OUT_OF_STOCK = "OUT_OF_STOCK"
 UNKNOWN = "UNKNOWN"
 
-def extract_element_text(html, selectors):
+def extract_element_text(html, selectors, ignore_tags=()):
+    """
+    Returns the text of the first element found by one of the selectors, or None.
+
+    ignore_tags: tags INSIDE that element whose text should be left out. Reading prices
+    uses it to skip crossed-out old prices. The default () is an empty tuple: skip nothing.
+    """
     soup = BeautifulSoup(html, "html.parser")
 
     for selector in selectors:
@@ -23,6 +29,12 @@ def extract_element_text(html, selectors):
             continue
         if not found_element:
             continue
+        # find_all(["del", "s"]) finds every tag with one of those names inside the element.
+        # decompose() removes a tag and everything in it. This only changes our own copy of
+        # the page (made by BeautifulSoup above), never the real website.
+        if ignore_tags:
+            for tag in found_element.find_all(list(ignore_tags)):
+                tag.decompose()
         # " " is the separator between the texts of nested tags. Without it,
         # <button>Añadir al carrito<span>29,99 €</span></button> becomes
         # "Añadir al carrito29,99 €" and the words get glued together

@@ -1,7 +1,17 @@
-"""Reading your settings: the product list (products.json) and secrets (.env)."""
+"""
+Reading your settings: the product list (products.json), shop profiles (shops.json)
+and secrets (.env).
+
+How a product's settings are decided, from strongest to weakest:
+1. what the product itself says in products.json
+2. the shop profile for its website in shops.json (if there is one)
+3. automatic mode: the standard product data the page contains (see structured_data.py)
+"""
 import difflib # part of Python: compares texts and finds similar ones
 import json
 import os
+import re
+from urllib.parse import urlsplit
 
 from src.log_setup import logger
 
@@ -29,23 +39,34 @@ def load_products(config_path):
         logger.error("%s contains invalid JSON: %s", config_path, error)
         return None
 
-# The fields a product must have, with an example of each to show in error messages.
-# Text fields hold one text; list fields hold several texts in [square brackets].
+# The fields a product must have. Text fields hold one text.
 REQUIRED_TEXT_FIELDS = ["name", "url"]
-REQUIRED_LIST_FIELDS = {
+# "Selector mode": where the button is and what its text means. These three go TOGETHER:
+# all three, or none (then the product uses a shop profile or automatic mode).
+# Each has an example to show in error messages. List fields hold texts in [square brackets].
+SELECTOR_FIELDS = {
     "stock_selector": '[".buy-button"]',
     "in_stock_text": '["Add to cart"]',
     "out_of_stock_text": '["Sold out"]',
 }
-# Fields you MAY add. A product without them simply doesn't use that feature.
+# Fields you MAY add. Without them, that feature is simply not used.
 OPTIONAL_LIST_FIELDS = {
     "price_selector": '[".price"]',
 }
 # Optional on/off switches. In JSON they are written true or false, WITHOUT quotes.
 OPTIONAL_SWITCH_FIELDS = ["use_browser"]
-ALL_FIELDS = (
-    REQUIRED_TEXT_FIELDS + list(REQUIRED_LIST_FIELDS) + list(OPTIONAL_LIST_FIELDS) + OPTIONAL_SWITCH_FIELDS
-)
+
+# The settings a shop profile can give (everything except name, url and variant)
+SHOP_FIELDS = list(SELECTOR_FIELDS) + list(OPTIONAL_LIST_FIELDS) + OPTIONAL_SWITCH_FIELDS
+ALL_FIELDS = REQUIRED_TEXT_FIELDS + SHOP_FIELDS + ["variant"]
+
+# In a shop profile, "{variant}" inside a selector is replaced with the product's "variant".
+VARIANT_PLACEHOLDER = "{variant}"
+# A variant is pasted INTO a CSS selector, so it may only contain simple characters:
+# letters (any language), numbers, spaces, "-" and "_". A quote or bracket would break the selector.
+VARIANT_PATTERN = re.compile(r"^[\w\- ]+$")
+# A shop profile name is a website name, like "shinyhit.com" (no https://, no "/" path)
+DOMAIN_PATTERN = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 
 def text_field_problem(product, field):
     """Checks one text field, like "name". Returns what's wrong, or None if it's fine."""
@@ -75,6 +96,51 @@ def list_field_problem(product, field, example):
             return f'item {number} of "{field}" is empty'
     return None
 
+def unknown_field_problem(settings, allowed_fields):
+    """
+    Unknown field names are usually typos. Without this check, a typo in an OPTIONAL
+    field ("price_selecter") would be silently ignored and price tracking would just
+    never happen. get_close_matches finds the known name that looks most like it.
+    """
+    for field in settings:
+        if field not in allowed_fields:
+            suggestion = difflib.get_close_matches(field, allowed_fields, n=1)
+            if suggestion:
+                return f'unknown field "{field}". Did you mean "{suggestion[0]}"?'
+            return f'unknown field "{field}". Valid fields: {", ".join(allowed_fields)}'
+    return None
+
+def settings_problem(settings):
+    """
+    Checks the settings a product and a shop profile have in common: the selector fields,
+    price_selector and use_browser. Returns what's wrong, or None if everything is fine.
+    """
+    # The three selector fields go together: all three or none
+    present = [field for field in SELECTOR_FIELDS if field in settings]
+    if 0 < len(present) < len(SELECTOR_FIELDS):
+        missing = [field for field in SELECTOR_FIELDS if field not in settings]
+        first_missing = missing[0]
+        return (
+            f'"stock_selector", "in_stock_text" and "out_of_stock_text" go together. '
+            f'Add "{first_missing}" (for example "{first_missing}": {SELECTOR_FIELDS[first_missing]}), '
+            f"or remove all three to use automatic mode"
+        )
+
+    # .items() gives each name together with its value: ("stock_selector", '[".buy-button"]')...
+    for field, example in list(SELECTOR_FIELDS.items()) + list(OPTIONAL_LIST_FIELDS.items()):
+        if field in settings:
+            problem = list_field_problem(settings, field, example)
+            if problem:
+                return problem
+
+    # isinstance(value, bool) is only True for real true/false. "true" in quotes is a
+    # TEXT, and any non-empty text counts as "yes" in Python, even "false"! So we refuse it.
+    for field in OPTIONAL_SWITCH_FIELDS:
+        if field in settings and not isinstance(settings[field], bool):
+            return f'"{field}" must be true or false, without quotes'
+
+    return None
+
 def find_product_problem(product):
     """
     Looks for the FIRST thing wrong with one product from products.json and describes it
@@ -86,17 +152,11 @@ def find_product_problem(product):
     if not isinstance(product, dict):
         return "each product must be written between { and }, with its fields inside"
 
-    # 1. Unknown field names are usually typos. Without this check, a typo in an OPTIONAL
-    #    field ("price_selecter") would be silently ignored and price tracking would just
-    #    never happen. get_close_matches finds the known name that looks most like it.
-    for field in product:
-        if field not in ALL_FIELDS:
-            suggestion = difflib.get_close_matches(field, ALL_FIELDS, n=1)
-            if suggestion:
-                return f'unknown field "{field}". Did you mean "{suggestion[0]}"?'
-            return f'unknown field "{field}". Valid fields: {", ".join(ALL_FIELDS)}'
+    problem = unknown_field_problem(product, ALL_FIELDS)
+    if problem:
+        return problem
 
-    # 2. The required fields, in the order they are usually written
+    # The required fields, in the order they are usually written
     for field in REQUIRED_TEXT_FIELDS:
         problem = text_field_problem(product, field)
         if problem:
@@ -106,24 +166,16 @@ def find_product_problem(product):
     if not product["url"].strip().startswith(("http://", "https://")):
         return '"url" must start with http:// or https://'
 
-    # .items() gives each name together with its value: ("stock_selector", '[".buy-button"]')...
-    for field, example in REQUIRED_LIST_FIELDS.items():
-        problem = list_field_problem(product, field, example)
+    problem = settings_problem(product)
+    if problem:
+        return problem
+
+    if "variant" in product:
+        problem = text_field_problem(product, "variant")
         if problem:
             return problem
-
-    # 3. Optional fields are only checked if you wrote them
-    for field, example in OPTIONAL_LIST_FIELDS.items():
-        if field in product:
-            problem = list_field_problem(product, field, example)
-            if problem:
-                return problem
-
-    # isinstance(value, bool) is only True for real true/false. "true" in quotes is a
-    # TEXT, and any non-empty text counts as "yes" in Python, even "false"! So we refuse it.
-    for field in OPTIONAL_SWITCH_FIELDS:
-        if field in product and not isinstance(product[field], bool):
-            return f'"{field}" must be true or false, without quotes'
+        if not VARIANT_PATTERN.match(product["variant"]):
+            return '"variant" may only contain letters, numbers, spaces, "-" and "_"'
 
     return None
 
@@ -139,6 +191,125 @@ def product_label(product, position):
     if isinstance(product, dict) and isinstance(product.get("name"), str) and product["name"].strip():
         return f'Product #{position} ("{product["name"]}")'
     return f"Product #{position}"
+
+# --- Shop profiles (config/shops.json) ---
+
+def load_shops(shops_path):
+    """
+    Reads shops.json: settings shared by every product of one website, written once.
+
+        {
+            "shop.example": {
+                "stock_selector": ["button.vp[data-vv='{variant}'] .status"],
+                "in_stock_text": ["€"],
+                "out_of_stock_text": ["Agotado"]
+            }
+        }
+
+    Returns two dictionaries: (profiles, problems)
+    - profiles: {website: settings} for every correct profile
+    - problems: {website: what's wrong} for every broken one, so products of that website
+      can say exactly why they're skipped instead of silently using automatic mode
+    Returns None if the file exists but can't be read at all (the check round then stops,
+    like with a broken products.json). The file is optional: no file means no profiles.
+    """
+    if shops_path is None or not shops_path.exists():
+        return {}, {}
+    try:
+        data = json.loads(shops_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        logger.error("%s contains invalid JSON: %s", shops_path, error)
+        return None
+    if not isinstance(data, dict):
+        logger.error('%s must contain {"website": {settings}, ...} between { and }', shops_path)
+        return None
+
+    profiles, problems = {}, {}
+    for website, settings in data.items():
+        domain = website.strip().lower()
+        if not DOMAIN_PATTERN.match(domain):
+            problem = 'the name must be a website like "shop.example", without https:// or /'
+        elif not isinstance(settings, dict):
+            problem = "its settings must be written between { and }"
+        else:
+            problem = unknown_field_problem(settings, SHOP_FIELDS) or settings_problem(settings)
+        if problem:
+            logger.error('Shop profile "%s" in %s is invalid: %s', website, shops_path.name, problem)
+            problems[domain] = problem
+        else:
+            profiles[domain] = settings
+    return profiles, problems
+
+def find_shop(url, websites):
+    """
+    Which shop profile applies to this URL? "www.shop.example" and "shop.example" are
+    the same shop. A profile for "shop.example" also covers "es.shop.example".
+    If several match, the longest (most specific) name wins.
+    """
+    host = (urlsplit(url).hostname or "").lower().removeprefix("www.")
+    matches = [w for w in websites if host == w or host.endswith("." + w)]
+    return max(matches, key=len) if matches else None
+
+def resolve_product(product, profiles, profile_problems):
+    """
+    Decides the final settings of one (already valid) product. Returns (settings, problem).
+
+    settings is a dictionary with: name, url, mode ("selectors" or "automatic"),
+    source (where the settings came from, shown by --inspect), and the selector fields,
+    price_selector and use_browser when they apply.
+    """
+    website = find_shop(product["url"], list(profiles) + list(profile_problems))
+    if website in profile_problems:
+        return None, f'the shop profile "{website}" in shops.json is invalid: {profile_problems[website]}'
+    profile = profiles.get(website, {})
+
+    settings = {"name": product["name"], "url": product["url"]}
+    # The three selector fields are taken as a group: the product's own, else the profile's
+    if "stock_selector" in product:
+        selector_source = product
+        settings["source"] = "products.json"
+    elif "stock_selector" in profile:
+        selector_source = profile
+        settings["source"] = f'shop profile "{website}"'
+    else:
+        selector_source = {}
+        settings["source"] = "automatic mode (the page's product data)"
+    for field in SELECTOR_FIELDS:
+        if field in selector_source:
+            settings[field] = selector_source[field]
+
+    # price_selector and use_browser: the product's own value wins, else the profile's
+    for field in ["price_selector", "use_browser"]:
+        if field in product:
+            settings[field] = product[field]
+        elif field in profile:
+            settings[field] = profile[field]
+
+    settings["mode"] = "selectors" if "stock_selector" in settings else "automatic"
+    if website and settings["source"] == "products.json" and profile:
+        settings["source"] += f' (shop profile "{website}" for the rest)'
+
+    # Fill in {variant} in every selector
+    variant = product.get("variant")
+    uses_variant = any(
+        VARIANT_PLACEHOLDER in selector
+        for field in ["stock_selector", "price_selector"]
+        for selector in settings.get(field, [])
+    )
+    if uses_variant and variant is None:
+        return None, (
+            f'the shop profile "{website}" needs a "variant" for each product '
+            f'(it uses {VARIANT_PLACEHOLDER} in its selectors), for example "variant": "espanol"'
+        )
+    if variant is not None and not uses_variant:
+        return None, '"variant" is set, but no selector for this product uses {variant}, so it would be ignored'
+    if variant is not None:
+        for field in ["stock_selector", "price_selector"]:
+            if field in settings:
+                settings[field] = [s.replace(VARIANT_PLACEHOLDER, variant) for s in settings[field]]
+        settings["source"] += f' with variant "{variant}"'
+
+    return settings, None
 
 def load_env_file(env_path):
     """

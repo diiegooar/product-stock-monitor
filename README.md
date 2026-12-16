@@ -37,9 +37,14 @@ INFO     Next check in 10 minutes
 
 ## Features
 
+- **Automatic mode**: for most shops a product needs only a name and a URL. The monitor reads
+  the standard product data (schema.org) that shops add to their pages for Google.
+- **Shop profiles**: for shops that need selectors, write them once per website in
+  `shops.json`, with a `{variant}` placeholder for products with versions (languages, sizes).
 - **Restock alerts**: a Discord message when a product goes from sold out to available.
 - **Price drop alerts**: optional, per product. Prices in Spanish (`1.299,99 €`) and
-  English (`$1,299.99`) formats are both understood.
+  English (`$1,299.99`) formats are both understood, and crossed-out old prices
+  (`<del>199,99 €</del> 129,99 €`) are ignored, so the current price is the one tracked.
 - **JavaScript pages**: for shops that add the buy button with JavaScript, the monitor can
   read the page with a hidden, locked-down Chromium browser (Playwright). See [Security](#security).
 - **Watch mode**: checks again every N minutes (10 by default, at least 2) until you stop it.
@@ -63,14 +68,17 @@ INFO     Next check in 10 minutes
 
 For every product in `config/products.json`, one check does this:
 
-1. **Download** the page with browser-like headers (`httpx`), or, for products with
+1. **Decide the settings**: the product's own selectors if it has them, else the shop
+   profile for its website in `config/shops.json`, else automatic mode.
+2. **Download** the page with browser-like headers (`httpx`), or, with
    `"use_browser": true`, open it in a hidden browser and let its JavaScript run (Playwright).
-2. **Find the buy button** with the first CSS selector that matches (`BeautifulSoup`).
-3. **Read its text** and compare it with your phrases: `IN_STOCK`, `OUT_OF_STOCK`,
-   or `UNKNOWN` when it can't tell.
+3. **Read the status**: `IN_STOCK`, `OUT_OF_STOCK`, or `UNKNOWN` when it can't tell.
+   - *Automatic mode*: from the page's schema.org product data (`"availability": "https://schema.org/InStock"`).
+   - *Selectors*: find the buy button with the first CSS selector that matches
+     (`BeautifulSoup`) and compare its text with your phrases.
 4. **Compare with the last check** (saved in `data/`). `OUT_OF_STOCK` → `IN_STOCK` means
    a restock, so a Discord message is sent.
-5. If the product has a `price_selector`, **read the price** and alert if it went down.
+5. **Read the price** (from the product data, or a `price_selector`) and alert if it went down.
 
 ## Getting started
 
@@ -102,33 +110,17 @@ Copy-Item config\products.example.json config\products.json
 ```
 
 `config/products.json` is ignored by git, so the products you watch stay private.
-It holds a list of products, each one between `{ }`:
+It holds a list of products, each one between `{ }`. Most of the time, a name and a URL
+are enough (**automatic mode**):
 
 ```json
 [
     {
         "name": "Pokemon Box",
-        "url": "https://shop.example/pokemon-box",
-        "stock_selector": [".buy-button", "#add-to-cart"],
-        "in_stock_text": ["Add to cart", "Añadir al carrito"],
-        "out_of_stock_text": ["Sold out", "Agotado", "No disponible"],
-        "price_selector": [".product-price"]
+        "url": "https://shop.example/pokemon-box"
     }
 ]
 ```
-
-| Field | Required | What it is |
-|---|---|---|
-| `name` | yes | Any name. Used in messages and to remember the product's status. |
-| `url` | yes | The product page, starting with `http://` or `https://`. |
-| `stock_selector` | yes | CSS selectors for the buy button. Tried in order, the first one found is used. |
-| `in_stock_text` | yes | Button texts that mean "you can buy it". |
-| `out_of_stock_text` | yes | Button texts that mean "sold out". |
-| `price_selector` | no | CSS selectors for the price. Add it to get price drop alerts. |
-| `use_browser` | no | `true` to read the page with the hidden browser, for shops that add the button with JavaScript. Slower (a few seconds per product), so only use it where needed. |
-
-To find a selector: in your browser, right-click the button > **Inspect**, and look at its
-`class` or `id` (`class="buy-button"` becomes `.buy-button`, `id="add-to-cart"` becomes `#add-to-cart`).
 
 Then check that the monitor reads the page the way you expect:
 
@@ -136,8 +128,66 @@ Then check that the monitor reads the page the way you expect:
 python -m src.main --inspect
 ```
 
-If `--inspect` finds nothing but the selector is right, the shop probably adds the button
-with JavaScript: add `"use_browser": true` to that product and run `--inspect` again.
+`--inspect` shows the product data it found and the result. If it says
+`Product data found: none`, that shop needs selectors (next section). If the shop builds
+its pages with JavaScript, try `"use_browser": true` first.
+
+#### When a shop needs selectors
+
+Some shops have no product data, or describe the whole product when you want one version
+(one language, one size). Then you tell the monitor where the buy button is: in your
+browser, right-click the button > **Inspect**, and look at its `class` or `id`
+(`class="buy-button"` becomes `.buy-button`, `id="add-to-cart"` becomes `#add-to-cart`).
+
+For one product, write the selectors in the product itself:
+
+```json
+{
+    "name": "Pokemon Box",
+    "url": "https://shop.example/pokemon-box",
+    "stock_selector": [".buy-button", "#add-to-cart"],
+    "in_stock_text": ["Add to cart", "Añadir al carrito"],
+    "out_of_stock_text": ["Sold out", "Agotado", "No disponible"],
+    "price_selector": [".product-price"]
+}
+```
+
+For **every product of a website**, write them once in a shop profile instead. Copy
+`config/shops.example.json` to `config/shops.json` (also private) and add the website:
+
+```json
+{
+    "shop.example": {
+        "stock_selector": ["button.version[data-version='{variant}'] .status"],
+        "in_stock_text": ["€"],
+        "out_of_stock_text": ["Agotado"],
+        "price_selector": ["button.version[data-version='{variant}'] .status"]
+    }
+}
+```
+
+`{variant}` is replaced with each product's `"variant"`, so one profile covers every
+version. Each product of that shop is then just:
+
+```json
+{ "name": "Pokemon Box (Spanish)", "url": "https://shop.example/pokemon-box", "variant": "spanish" }
+```
+
+The profile covers `www.shop.example` and sub-sites like `es.shop.example` too. A product's
+own fields always win over its shop profile.
+
+| Field | Where | What it is |
+|---|---|---|
+| `name` | product (required) | Any name. Used in messages and to remember the product's status. |
+| `url` | product (required) | The product page, starting with `http://` or `https://`. |
+| `variant` | product | Which version to watch, filled into `{variant}` in its shop profile. Letters, numbers, spaces, `-` and `_`. |
+| `stock_selector` | product or profile | CSS selectors for the buy button. Tried in order, the first one found is used. |
+| `in_stock_text` | product or profile | Button texts that mean "you can buy it". |
+| `out_of_stock_text` | product or profile | Button texts that mean "sold out". |
+| `price_selector` | product or profile | CSS selectors for the price. Optional with selectors; in automatic mode it replaces the product data's price. |
+| `use_browser` | product or profile | `true` to read the page with the hidden browser, for shops that build pages with JavaScript. Slower (a few seconds per product), so only use it where needed. |
+
+`stock_selector`, `in_stock_text` and `out_of_stock_text` go together: all three or none.
 
 ### 2. Connect Discord
 
@@ -162,8 +212,8 @@ Without a webhook the monitor still works, and alerts only appear in the log.
 | `python -m src.main --test-notification` | Send a test message to Discord. |
 | `python -m src.main --help` | List all options. |
 
-`products.json` is read again on every check, so in watch mode you can edit it without
-restarting.
+`products.json` and `shops.json` are read again on every check, so in watch mode you can
+edit them without restarting.
 
 ## Project structure
 
@@ -174,14 +224,15 @@ src/
 ├── fetching.py     downloading pages (size limit, safe redirects)
 ├── browser.py      reading JavaScript pages with a locked-down hidden browser
 ├── detection.py    finding the button and deciding IN_STOCK / OUT_OF_STOCK / UNKNOWN
+├── structured_data.py  automatic mode: reading the page's schema.org product data
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
-├── config.py       reading and validating products.json and .env
+├── config.py       reading and validating products.json, shops.json and .env
 ├── storage.py      saving and loading the JSON files in data/
 └── log_setup.py    logging to the terminal and to logs/stock_monitor.log
 tests/              automated tests (pytest)
-config/             products.example.json (template) and products.json (your private list)
+config/             templates (*.example.json) and your private products.json and shops.json
 data/               what the monitor remembers between checks (created automatically)
 logs/               log files (created automatically)
 ```
@@ -203,6 +254,12 @@ vulnerabilities on every push and every week.
 
 ## Design decisions
 
+- **Automatic mode first, selectors when needed**: schema.org product data looks the same
+  on every shop, so most products need no setup. But it describes the product as a whole,
+  so selectors (per product or per shop) are kept for versions and for shops without it.
+- **Mistakes are refused, not guessed**: a product of a shop whose profile needs a
+  `variant` but has none is skipped with a clear message, instead of quietly watching
+  the wrong thing.
 - **Plain HTTP requests by default, a browser only when asked**: a normal download takes
   a fraction of a second, while a browser takes a few seconds and runs code from the
   website. So the browser is opt-in, per product, with `use_browser`.

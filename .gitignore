@@ -7,6 +7,7 @@ __pycache__/
 
 # Your own product list stays private. config/products.example.json is the shared template.
 config/products.json
+config/shops.json
 
 # Generated stock data
 data/stock_data.json

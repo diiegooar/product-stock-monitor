@@ -1,10 +1,11 @@
 """Tests for price tracking (feature D)."""
 import json
+import logging
 
 import pytest
 
 from src.config import is_valid_product
-from src.detection import IN_STOCK
+from src.detection import IN_STOCK, extract_element_text
 from src.inspection import inspect_html, format_inspection
 from src.monitor import check_product, has_price_dropped, run_check
 from src.notify import build_price_drop_message
@@ -47,6 +48,42 @@ def test_extract_price_uses_first_selector_found():
 
     assert extract_price(html, [".wrong", ".price"]) == 34.95
     assert extract_price(html, [".wrong"]) is None
+
+# --- Crossed-out old prices ---
+
+@pytest.mark.parametrize("html", [
+    '<span class="price"><del>199,99 €</del> 129,99 €</span>',
+    '<span class="price"><s>199,99 €</s> 129,99 €</span>',
+    '<span class="price"><strike>199,99 €</strike> 129,99 €</span>',
+    '<span class="price">129,99 € <del>199,99 €</del></span>', # old price written after
+    '<span class="price"><del>199,99 €</del> <ins>129,99 €</ins></span>', # WooCommerce style
+])
+def test_crossed_out_old_price_is_ignored(html):
+    assert extract_price(html, [".price"]) == 129.99
+
+def test_price_without_discount_still_works():
+    assert extract_price('<span class="price">35,99 €</span>', [".price"]) == 35.99
+
+def test_only_old_price_means_no_price():
+    # If the ONLY number is crossed out, there is no current price to read
+    assert extract_price('<span class="price"><del>199,99 €</del> Agotado</span>', [".price"]) is None
+
+def test_shop_language_box():
+    # The real structure of the shop's language buttons (in stock and sold out)
+    html = """
+    <button class="vp on" data-vv="ingles"><span class="nm">Inglés</span>
+      <span class="pp2 num"><del>199,99 €</del> 129,99 €</span></button>
+    <button class="vp off" data-vv="espanol" disabled><span class="nm">Español</span>
+      <span class="pp2 num">Agotado</span></button>
+    """
+
+    assert extract_price(html, ["button.vp[data-vv='ingles'] .pp2"]) == 129.99
+    assert extract_price(html, ["button.vp[data-vv='espanol'] .pp2"]) is None
+
+def test_ignoring_old_prices_doesnt_change_stock_text():
+    # The stock check reads the whole text, crossed-out parts included, exactly as before
+    html = '<button class="buy"><del>Agotado</del> Añadir al carrito</button>'
+    assert extract_element_text(html, [".buy"]) == "Agotado Añadir al carrito"
 
 # --- price_selector in products.json ---
 
@@ -169,6 +206,20 @@ def test_price_drop_without_webhook_sends_nothing(tmp_path, monkeypatch):
 
     assert sent == []
 
+def test_missing_price_while_sold_out_is_not_a_warning(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger="stock_monitor")
+    page = '<button class="buy-button">Agotado</button><span class="price">Agotado</span>'
+
+    sent, saved = run_one_round(tmp_path, monkeypatch, {"Pokemon Box": 39.99}, page)
+
+    assert saved == {"Pokemon Box": 39.99} # the last real price is kept
+    assert "No price shown for Pokemon Box while it's sold out" in caplog.text
+    # No WARNING-level message about the price
+    assert not any(
+        record.levelno >= logging.WARNING and "Price" in record.getMessage()
+        for record in caplog.records
+    )
+
 def test_missing_price_keeps_old_price(tmp_path, monkeypatch, caplog):
     page = '<button class="buy-button">Añadir al carrito</button>' # no price on the page
     sent, saved = run_one_round(tmp_path, monkeypatch, {"Pokemon Box": 39.99}, page)
@@ -206,6 +257,12 @@ def test_inspect_shows_price():
     assert report["price_text"] == "1.299,99 €"
     assert report["price"] == 1299.99
     assert 'Price: "1.299,99 €" -> 1299.99' in format_inspection("Box", "https://x", report)
+
+def test_inspect_shows_price_without_old_price():
+    html = '<button class="buy-button">Añadir al carrito</button><span class="price"><del>199,99 €</del> 129,99 €</span>'
+    report = inspect_html(html, [".buy-button"], ["Añadir al carrito"], ["Agotado"], [".price"])
+
+    assert 'Price: "129,99 €" -> 129.99' in format_inspection("Box", "https://x", report)
 
 def test_inspect_price_not_found():
     report = inspect_html(page_with_price("29,99 €"), [".buy-button"], ["Añadir al carrito"], ["Agotado"], [".nope"])

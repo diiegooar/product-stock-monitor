@@ -1,0 +1,20 @@
+{
+    "shop.example": {
+        "stock_selector": [
+            "button.version[data-version='{variant}'] .status"
+        ],
+        "in_stock_text": [
+            "€"
+        ],
+        "out_of_stock_text": [
+            "Agotado",
+            "Sold out"
+        ],
+        "price_selector": [
+            "button.version[data-version='{variant}'] .status"
+        ]
+    },
+    "js-shop.example": {
+        "use_browser": true
+    }
+}

@@ -24,6 +24,8 @@ runs their JavaScript. Every page is treated as potentially hostile.
 | A library used by the monitor has a known security hole | All versions are pinned in `requirements.txt`. **pip-audit** checks them against public vulnerability databases on every push and every Monday. **Dependabot** proposes updates weekly. |
 | A compromised GitHub Action | Actions are pinned to exact commit IDs. Workflows only get read access to the repository and don't keep credentials. |
 | A page's code runs inside the monitor itself | Nothing from a page is ever executed by the Python program. It only reads the finished HTML as text. |
+| A page's product data (automatic mode) is built to crash the monitor | It's read as plain data with `json.loads`, never executed. Broken blocks are skipped, and data nested deeper than 25 levels is ignored instead of exhausting memory. |
+| A `variant` changes what a selector means | A `variant` is pasted into CSS selectors, so it may only contain letters, numbers, spaces, `-` and `_`. Quotes and brackets, which could change the selector, are refused. |
 
 ## What you should do
 

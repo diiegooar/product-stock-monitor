@@ -8,6 +8,10 @@ from src import detection
 # \d means "one digit", + means "one or more", (?: ... )* means "this group, zero or more times".
 NUMBER_PATTERN = re.compile(r"\d+(?:[.,]\d+)*")
 
+# HTML tags shops use to draw a line through an OLD price: <del>69,95 €</del> 64,99 €.
+# Their text is skipped, so the price we read is the current one.
+OLD_PRICE_TAGS = ("del", "s", "strike")
+
 def parse_price(text):
     """
     Turns a price text into a number (a float, Python's type for numbers with decimals).
@@ -51,16 +55,20 @@ def parse_price(text):
 
     return float(number) # float("1299.99") -> the number 1299.99
 
-def extract_price(html, price_selectors):
+def extract_price_text(html, price_selectors):
     """
-    Finds the price element on the page and returns its price as a number,
-    or None if no selector found anything or the text had no number.
-
+    The text of the price element, WITHOUT crossed-out old prices.
     It reuses extract_element_text from detection.py: finding "the first selector
     that matches and its text" is exactly the same job as for the buy button.
     """
-    text = detection.extract_element_text(html, price_selectors)
-    return parse_price(text)
+    return detection.extract_element_text(html, price_selectors, ignore_tags=OLD_PRICE_TAGS)
+
+def extract_price(html, price_selectors):
+    """
+    Finds the price element on the page and returns its current price as a number,
+    or None if no selector found anything or the text had no number.
+    """
+    return parse_price(extract_price_text(html, price_selectors))
 
 def format_price(price):
     """29.9 -> "29.90": always two decimals, the way prices are usually written."""

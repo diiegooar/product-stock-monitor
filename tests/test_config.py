@@ -31,6 +31,16 @@ def test_valid_product_has_no_problem():
     assert find_product_problem(make_product()) is None
     assert find_product_problem(make_product(price_selector=[".price"])) is None
 
+def test_name_and_url_alone_is_valid():
+    # Automatic mode: no selector fields at all is allowed
+    product = make_product(stock_selector=None, in_stock_text=None, out_of_stock_text=None)
+
+    assert product == {"name": "Pokemon Box", "url": "https://shop.example/box"}
+    assert find_product_problem(product) is None
+
+def test_variant_can_use_letters_from_any_language():
+    assert find_product_problem(make_product(variant="español-2 edición_b")) is None
+
 # Each row: the change that breaks the product, and a piece of the message we expect.
 @pytest.mark.parametrize("changes, expected", [
     ({"name": None}, '"name" is missing'),
@@ -38,7 +48,12 @@ def test_valid_product_has_no_problem():
     ({"name": 42}, '"name" must be a text in quotes'),
     ({"url": None}, '"url" is missing'),
     ({"url": "www.shop.com/box"}, '"url" must start with http:// or https://'),
-    ({"stock_selector": None}, '"stock_selector" is missing. Add it, for example: "stock_selector": [".buy-button"]'),
+    # The three selector fields go together: removing only one of them is a mistake
+    ({"stock_selector": None}, 'go together. Add "stock_selector" (for example "stock_selector": [".buy-button"])'),
+    ({"in_stock_text": None, "out_of_stock_text": None}, 'Add "in_stock_text"'),
+    ({"variant": ""}, '"variant" is empty'),
+    ({"variant": "es'] button"}, '"variant" may only contain letters, numbers'),
+    ({"use_browser": "true"}, '"use_browser" must be true or false, without quotes'),
     ({"stock_selector": ".buy-button"}, '"stock_selector" must be a list in square brackets'),
     ({"in_stock_text": []}, '"in_stock_text" is an empty list'),
     ({"out_of_stock_text": ["Sold out", ""]}, 'item 2 of "out_of_stock_text" is empty'),
@@ -95,7 +110,8 @@ def test_check_logs_the_reason(tmp_path, monkeypatch, caplog):
 
     run_check(config_path, tmp_path / "stock.json", "", tmp_path / "problems.json", tmp_path / "prices.json")
 
-    assert 'Product #1 ("Pokemon Box") in products.json is invalid: "in_stock_text" is missing' in caplog.text
+    assert 'Product #1 ("Pokemon Box") in products.json is invalid: "stock_selector", "in_stock_text"' in caplog.text
+    assert 'Add "in_stock_text"' in caplog.text
 
 def test_inspect_prints_the_reason(tmp_path, capsys):
     config_path = write_config(tmp_path, [make_product(url="shop.example/box")])

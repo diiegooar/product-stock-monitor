@@ -3,7 +3,7 @@ import time
 
 import httpx
 
-from src import config, detection, fetching, notify, prices, storage
+from src import config, detection, fetching, notify, prices, storage, structured_data
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -40,9 +40,12 @@ def track_problem(previous_count, has_problem, threshold=PROBLEM_ALERT_AFTER):
 
 def check_product(url, selectors, in_stock_text, out_of_stock_text, price_selectors=None, use_browser=False):
     """
-    Downloads the page ONCE and reads both the stock status and (if you asked for it) the price.
+    Downloads the page ONCE and reads both the stock status and the price.
 
-    price_selectors=None means "this product has no price_selector": the price is then None.
+    - With selectors: the status comes from the button text, and the price from
+      price_selectors if given (price_selectors=None means "no price tracking").
+    - With selectors=None: AUTOMATIC MODE. Status and price come from the standard product
+      data inside the page (structured_data.py). A price_selector, if given, still wins.
     The "=None" is a default value, used when the caller doesn't pass that argument.
     use_browser=True downloads the page with the hidden browser (for JavaScript pages).
     """
@@ -57,12 +60,16 @@ def check_product(url, selectors, in_stock_text, out_of_stock_text, price_select
             "error": str(error),
         }
 
-    price = None
-    if price_selectors:
-        price = prices.extract_price(html, price_selectors)
+    if selectors:
+        status = detection.detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text)
+        price = prices.extract_price(html, price_selectors) if price_selectors else None
+    else:
+        data = structured_data.read_structured_data(html, url)
+        status = data["status"]
+        price = prices.extract_price(html, price_selectors) if price_selectors else data["price"]
 
     return {
-        "status": detection.detect_stock_from_html(html, selectors, in_stock_text, out_of_stock_text),
+        "status": status,
         "price": price,
         "error": None,
     }
@@ -76,14 +83,15 @@ def has_price_dropped(previous_price, current_price):
         return False
     return current_price < previous_price
 
-def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
+def run_check(config_path, data_path, webhook_url, problems_path, prices_path, shops_path=None):
     """
     ONE round of checking: read the product list, check every product once,
     send alerts for restocks and save the results. In watch mode this function
     is simply called again and again.
 
-    The files are read again in every round, so you can edit products.json
-    while the monitor is running and the next round will use your changes.
+    The files are read again in every round, so you can edit products.json (and
+    shops.json) while the monitor is running and the next round will use your changes.
+    shops_path is the optional file with shop profiles (None = no shop profiles).
 
     problems_path is the file that remembers how many problem checks in a row
     each product has had, so the count survives when you restart the program.
@@ -97,6 +105,12 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
     if products is None:
         logger.error("Skipping this check: could not load products")
         return
+
+    shops = config.load_shops(shops_path)
+    if shops is None:
+        logger.error("Skipping this check: could not load shop profiles")
+        return
+    profiles, profile_problems = shops # a pair of values can be split into two variables
 
     stock_data = storage.load_stock_data(data_path) # If you load the data after the loop, you won't have the previous statuses available when checking each product. So we load the data before
 
@@ -121,6 +135,10 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
         problem = config.find_product_problem(product)
+        settings = None
+        if not problem:
+            # The final settings: the product's own, its shop profile, or automatic mode
+            settings, problem = config.resolve_product(product, profiles, profile_problems)
         if problem:
             logger.warning(
                 "%s in products.json is invalid: %s. Skipping it",
@@ -128,24 +146,25 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
             )
             continue
 
-        name = product["name"]
-        url = product["url"]
-        selectors = product["stock_selector"]
-
-        in_stock_text = product["in_stock_text"]
-        out_of_stock_text = product["out_of_stock_text"]
+        name = settings["name"]
+        url = settings["url"]
+        automatic = settings["mode"] == "automatic"
 
         previous_status = stock_data.get(name)
 
         logger.info("Checking %s", name)
-        logger.debug("URL: %s", url)
+        logger.debug("URL: %s | settings from: %s", url, settings["source"])
 
-        # .get() returns None when the product has no "price_selector" (it's optional)
-        price_selectors = product.get("price_selector")
+        # .get() returns None when a setting isn't there (they are optional)
+        price_selectors = settings.get("price_selector")
 
         result = check_product(
-            url, selectors, in_stock_text, out_of_stock_text, price_selectors,
-            product.get("use_browser", False), # False if the product doesn't say
+            url,
+            settings.get("stock_selector"), # None in automatic mode
+            settings.get("in_stock_text"),
+            settings.get("out_of_stock_text"),
+            price_selectors,
+            settings.get("use_browser", False), # False if nothing says otherwise
         )
 
         # problem_reason stays None when everything went fine
@@ -162,11 +181,19 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
                     notify.send_discord_notification(webhook_url, notify.build_restock_message(name, url))
             if current_status in (detection.IN_STOCK, detection.OUT_OF_STOCK):
                 stock_data[name] = current_status
+            elif automatic:
+                problem_reason = (
+                    "the page has no product data the monitor can read automatically "
+                    "(add selectors to the product or a shop profile)"
+                )
             else:
                 problem_reason = "the button or its text was not recognized (result UNKNOWN)"
 
-            if price_selectors:
-                check_price(name, url, result["price"], price_data, webhook_url)
+            # Prices are tracked when you gave a price_selector, and in automatic mode
+            # (the page's product data includes the price). If automatic mode found no
+            # product data at all, that problem is already reported above: no price warning too.
+            if price_selectors or (automatic and current_status != detection.UNKNOWN):
+                check_price(name, url, result["price"], price_data, webhook_url, current_status)
         else:
             # One product failing is not fatal: we log it and move on to the next one
             logger.warning("Check failed for %s: %s", name, result["error"])
@@ -197,18 +224,24 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path):
 
     logger.info("Stock check finished")
 
-def check_price(name, url, current_price, price_data, webhook_url):
+def check_price(name, url, current_price, price_data, webhook_url, status=None):
     """
     Handles the price of one product: logs it, compares it with the last one saved,
     sends a Discord alert if it dropped, and remembers the new price.
 
     price_data is the dictionary {product name: last price}. Changing it here also
     changes it for run_check (it's the same dictionary, not a copy), which saves it at the end.
+    status is the stock status of this check, used to decide how worrying a missing price is.
     """
     if current_price is None:
         # The price element wasn't found or had no number. We keep the old price saved,
         # so a temporary problem doesn't make the next real price look like a "drop".
-        logger.warning("Price not found for %s. Run --inspect to check price_selector", name)
+        if status == detection.OUT_OF_STOCK:
+            # Many shops show "Agotado" instead of a price while sold out: that's normal,
+            # so only a quiet debug line (not shown in the terminal), not a warning every round
+            logger.debug("No price shown for %s while it's sold out", name)
+        else:
+            logger.warning("Price not found for %s. Run --inspect to check price_selector", name)
         return
 
     previous_price = price_data.get(name)
