@@ -41,6 +41,8 @@ INFO     Next check in 10 minutes
   the standard product data (schema.org) that shops add to their pages for Google.
 - **Shop profiles**: for shops that need selectors, write them once per website in
   `shops.json`, with a `{variant}` placeholder for products with versions (languages, sizes).
+- **History**: every restock, sold-out and price change is added as a row to
+  `data/history.csv`, which opens in any spreadsheet. See [History](#history).
 - **Pause without deleting**: `"enabled": false` pauses a product, or a whole shop.
 - **Restock alerts**: a Discord message when a product goes from sold out to available.
 - **Price drop alerts**: optional, per product. Prices in Spanish (`1.299,99 €`) and
@@ -225,6 +227,27 @@ Without a webhook the monitor still works, and alerts only appear in the log.
 `products.json` and `shops.json` are read again on every check, so in watch mode you can
 edit them without restarting.
 
+### History
+
+Every time something changes, one row is added to `data/history.csv`:
+
+```text
+time,product,status,price,event
+2026-12-17 10:00:03,ETB Dominio Delta,OUT_OF_STOCK,64.99,first check
+2026-12-17 18:40:11,ETB Dominio Delta,IN_STOCK,64.99,restock
+2026-12-18 09:10:45,ETB Dominio Delta,IN_STOCK,59.99,price drop
+```
+
+- **Only changes are recorded**, not every check, so the file stays small and readable.
+  The `event` is `first check`, `restock`, `sold out`, `price drop`, `price rise` or
+  `price first seen` (joined with `+` when several happen at once).
+- **The time is your computer's clock.** The file is git-ignored and is only ever added to.
+- **Open it in Google Sheets or LibreOffice** and it just works. In Excel with Spanish
+  settings, use *Datos > Desde texto/CSV*: it asks for the separator, while a double click
+  can put everything in one column.
+- **Close it in Excel before the next check.** Excel locks the file while it's open, so
+  the monitor can't add rows (it warns in the log and keeps working, but those rows are lost).
+
 ## Project structure
 
 ```text
@@ -236,6 +259,7 @@ src/
 ├── detection.py    finding the button and deciding IN_STOCK / OUT_OF_STOCK / UNKNOWN
 ├── structured_data.py  automatic mode: reading the page's schema.org product data
 ├── backoff.py      pausing a website that asks us to slow down
+├── history.py      the CSV history of changes
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
@@ -313,5 +337,4 @@ The full list, what you should do yourself, and the known limitations are in [SE
 
 ## Possible next steps
 
-- Keep a CSV history of prices and stock, to see changes over time
 - Start automatically with Windows (Task Scheduler)

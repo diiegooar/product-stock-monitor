@@ -113,6 +113,7 @@ def main():
     problems_path = project_root / "data" / "problem_counts.json"
     prices_path = project_root / "data" / "prices.json"
     backoff_path = project_root / "data" / "backoff.json" # websites that asked us to slow down
+    history_path = project_root / "data" / "history.csv" # every restock and price change, for you to open
 
     if args.inspect:
         inspection.run_inspect(config_path, shops_path)
@@ -121,17 +122,19 @@ def main():
     if not args.watch:
         # Without --watch: check once and finish, like before
         monitor.run_check(
-            config_path, data_path, webhook_url, problems_path, prices_path, shops_path, backoff_path
+            config_path, data_path, webhook_url, problems_path, prices_path,
+            shops_path, backoff_path, history_path,
         )
         return
 
     logger.info("Watching products every %d minutes. Press Ctrl+C to stop", args.interval)
     try:
         # lambda creates a tiny function without a name. run_watch calls it every round,
-        # and it runs run_check with our seven values.
+        # and it runs run_check with our eight values.
         monitor.run_watch(
             lambda: monitor.run_check(
-                config_path, data_path, webhook_url, problems_path, prices_path, shops_path, backoff_path
+                config_path, data_path, webhook_url, problems_path, prices_path,
+                shops_path, backoff_path, history_path,
             ),
             args.interval * 60, # minutes -> seconds, because time.sleep counts in seconds
         )

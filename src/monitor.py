@@ -3,7 +3,7 @@ import time
 
 import httpx
 
-from src import backoff, config, detection, fetching, notify, prices, storage, structured_data
+from src import backoff, config, detection, fetching, history, notify, prices, storage, structured_data
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -89,7 +89,10 @@ def has_price_dropped(previous_price, current_price):
         return False
     return current_price < previous_price
 
-def run_check(config_path, data_path, webhook_url, problems_path, prices_path, shops_path=None, backoff_path=None):
+def run_check(
+    config_path, data_path, webhook_url, problems_path, prices_path,
+    shops_path=None, backoff_path=None, history_path=None,
+):
     """
     ONE round of checking: read the product list, check every product once,
     send alerts for restocks and save the results. In watch mode this function
@@ -105,6 +108,8 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
     that have a price_selector in products.json).
     backoff_path is the file with the websites that asked us to slow down (see backoff.py).
     None = remember them only during this round.
+    history_path is the CSV file where every change (restock, sold out, price move) is
+    added as a row (see history.py). None = no history.
     """
     logger.info("Stock check started")
 
@@ -145,6 +150,10 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
     if backoff_data is None:
         logger.warning("Saved back-off pauses could not be read. Starting them again")
         backoff_data = {}
+
+    # The changes found in this round. They are written to the history file together, once,
+    # at the end: one write instead of one per product.
+    history_rows = []
 
     # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
     for position, product in enumerate(products, start=1):
@@ -236,8 +245,15 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
             # Prices are tracked when you gave a price_selector, and in automatic mode
             # (the page's product data includes the price). If automatic mode found no
             # product data at all, that problem is already reported above: no price warning too.
+            # We read the last price BEFORE check_price, because check_price replaces it
+            previous_price = price_data.get(name)
             if price_selectors or (automatic and current_status != detection.UNKNOWN):
                 check_price(name, url, result["price"], price_data, webhook_url, current_status)
+
+            # Anything new since the last check? Then it goes in the history
+            event = history.describe_changes(previous_status, current_status, previous_price, result["price"])
+            if event:
+                history_rows.append(history.make_row(name, stock_data.get(name), result["price"], event))
         else:
             # One product failing is not fatal: we log it and move on to the next one
             logger.warning("Check failed for %s: %s", name, result["error"])
@@ -267,6 +283,8 @@ def run_check(config_path, data_path, webhook_url, problems_path, prices_path, s
     storage.save_stock_data(prices_path, price_data)
     if backoff_path:
         storage.save_stock_data(backoff_path, backoff_data)
+    if history_path:
+        history.append_rows(history_path, history_rows)
 
     logger.info("Stock check finished")
 
