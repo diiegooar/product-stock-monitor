@@ -175,7 +175,24 @@ For **every product of a website**, write them once in a shop profile instead. C
 ```
 
 `{variant}` is replaced with each product's `"variant"`, so one profile covers every
-version. Each product of that shop is then just:
+version.
+
+**Shops where only some products have versions:** add a second selector without
+`{variant}` to each list. A product with a `variant` uses only the selectors that have the
+placeholder; a product without one uses only the others:
+
+```json
+"stock_selector": [
+    "button.version[data-version='{variant}'] .status",
+    "body:not(:has(button.version)) .buy-button"
+]
+```
+
+`body:not(:has(button.version))` means "only on pages that have no version buttons". With
+it, forgetting the `variant` on a product that does have versions gives `UNKNOWN`
+instead of silently watching whichever version the page shows.
+
+Each product of that shop is then just:
 
 ```json
 { "name": "Pokemon Box (Spanish)", "url": "https://shop.example/pokemon-box", "variant": "spanish" }

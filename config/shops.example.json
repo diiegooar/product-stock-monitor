@@ -1,17 +1,20 @@
 {
     "shop.example": {
         "stock_selector": [
-            "button.version[data-version='{variant}'] .status"
+            "button.version[data-version='{variant}'] .status",
+            "body:not(:has(button.version)) .buy-button"
         ],
         "in_stock_text": [
-            "€"
+            "€",
+            "Add to cart"
         ],
         "out_of_stock_text": [
             "Agotado",
             "Sold out"
         ],
         "price_selector": [
-            "button.version[data-version='{variant}'] .status"
+            "button.version[data-version='{variant}'] .status",
+            "body:not(:has(button.version)) .product-price"
         ]
     },
     "js-shop.example": {

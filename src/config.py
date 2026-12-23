@@ -291,24 +291,38 @@ def resolve_product(product, profiles, profile_problems):
     if website and settings["source"] == "products.json" and profile:
         settings["source"] += f' (shop profile "{website}" for the rest)'
 
-    # Fill in {variant} in every selector
+    # {variant} in selectors. A shop can have products with versions (languages) and without:
+    # - product WITH a variant: only the selectors containing {variant} are used, filled in.
+    #   No fallback, so a misspelled variant gives UNKNOWN instead of reading something else.
+    # - product WITHOUT a variant: only the selectors that don't contain {variant} are used.
+    # A list with no {variant} at all is used as it is in both cases.
     variant = product.get("variant")
-    uses_variant = any(
-        VARIANT_PLACEHOLDER in selector
-        for field in ["stock_selector", "price_selector"]
-        for selector in settings.get(field, [])
-    )
-    if uses_variant and variant is None:
-        return None, (
-            f'the shop profile "{website}" needs a "variant" for each product '
-            f'(it uses {VARIANT_PLACEHOLDER} in its selectors), for example "variant": "espanol"'
-        )
-    if variant is not None and not uses_variant:
-        return None, '"variant" is set, but no selector for this product uses {variant}, so it would be ignored'
+    uses_variant = False
+    for field in ["stock_selector", "price_selector"]:
+        selectors = settings.get(field, [])
+        with_placeholder = [s for s in selectors if VARIANT_PLACEHOLDER in s]
+        if not with_placeholder:
+            continue
+        uses_variant = True
+
+        if variant is not None:
+            settings[field] = [s.replace(VARIANT_PLACEHOLDER, variant) for s in with_placeholder]
+            continue
+
+        without_placeholder = [s for s in selectors if VARIANT_PLACEHOLDER not in s]
+        if without_placeholder:
+            settings[field] = without_placeholder
+        elif field == "price_selector":
+            del settings[field] # no price selector for single-version pages: no price tracking
+        else:
+            return None, (
+                f'the shop profile "{website}" needs a "variant" for each product '
+                f'(all its stock selectors use {VARIANT_PLACEHOLDER}), for example "variant": "espanol"'
+            )
+
     if variant is not None:
-        for field in ["stock_selector", "price_selector"]:
-            if field in settings:
-                settings[field] = [s.replace(VARIANT_PLACEHOLDER, variant) for s in settings[field]]
+        if not uses_variant:
+            return None, '"variant" is set, but no selector for this product uses {variant}, so it would be ignored'
         settings["source"] += f' with variant "{variant}"'
 
     return settings, None

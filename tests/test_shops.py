@@ -162,6 +162,86 @@ def test_broken_profile_skips_its_products_instead_of_guessing():
 
     assert problem == 'the shop profile "shop.example" in shops.json is invalid: something is wrong'
 
+# --- Shops where some products have versions and others don't ---
+
+# The second selector of each list is for pages WITHOUT version buttons
+MIXED_PROFILE = {
+    "stock_selector": ["button.vp[data-vv='{variant}'] .pp2", "body:not(:has(button.vp)) button.buy"],
+    "in_stock_text": ["€"],
+    "out_of_stock_text": ["Agotado", "Avísame"],
+    "price_selector": ["button.vp[data-vv='{variant}'] .pp2", "body:not(:has(button.vp)) .price"],
+}
+
+SINGLE_PAGE = '<body><span class="price">59,99 €</span><button class="buy">Avísame</button></body>'
+# A page with versions also has a main button and price, showing whichever version is selected
+VERSIONS_PAGE = (
+    "<body>" + SHOP_PAGE + '<span class="price">129,99 €</span>'
+    '<button class="buy">Añadir al carrito · 129,99 €</button></body>'
+)
+
+def resolve(**extra):
+    product = {"name": "Box", "url": "https://shop.example/box", **extra}
+    return resolve_product(product, {"shop.example": MIXED_PROFILE}, {})
+
+def test_without_variant_only_the_other_selectors_are_used():
+    settings, problem = resolve()
+
+    assert problem is None
+    assert settings["stock_selector"] == ["body:not(:has(button.vp)) button.buy"]
+    assert settings["price_selector"] == ["body:not(:has(button.vp)) .price"]
+
+def test_with_variant_only_the_variant_selectors_are_used():
+    # No fallback: with a misspelled variant, the monitor must not quietly read another button
+    settings, problem = resolve(variant="ingles")
+
+    assert problem is None
+    assert settings["stock_selector"] == ["button.vp[data-vv='ingles'] .pp2"]
+    assert settings["price_selector"] == ["button.vp[data-vv='ingles'] .pp2"]
+
+def test_a_price_selector_without_placeholder_is_kept_with_a_variant():
+    profile = dict(MIXED_PROFILE, price_selector=[".price"])
+    product = {"name": "Box", "url": "https://shop.example/box", "variant": "ingles"}
+
+    settings, problem = resolve_product(product, {"shop.example": profile}, {})
+
+    assert problem is None
+    assert settings["price_selector"] == [".price"]
+
+def test_price_tracking_is_off_when_every_price_selector_needs_a_variant():
+    profile = dict(MIXED_PROFILE, price_selector=["button.vp[data-vv='{variant}'] .pp2"])
+
+    settings, problem = resolve_product(
+        {"name": "Box", "url": "https://shop.example/box"}, {"shop.example": profile}, {},
+    )
+
+    assert problem is None
+    assert "price_selector" not in settings
+
+@pytest.mark.parametrize("page, extra, expected_status, expected_price", [
+    (SINGLE_PAGE, {}, OUT_OF_STOCK, 59.99),
+    (VERSIONS_PAGE, {"variant": "ingles"}, IN_STOCK, 129.99),
+    (VERSIONS_PAGE, {"variant": "espanol"}, OUT_OF_STOCK, None),
+    # Mistakes must be noticed, not guessed:
+    (VERSIONS_PAGE, {}, None, None),                      # forgot the variant
+    (SINGLE_PAGE, {"variant": "japones"}, None, None),    # a variant the page doesn't have
+    (VERSIONS_PAGE, {"variant": "ingels"}, None, None),   # misspelled
+])
+def test_mixed_shop_round(tmp_path, monkeypatch, page, extra, expected_status, expected_price):
+    config_path = write_json(tmp_path / "products.json", [
+        {"name": "Box", "url": "https://shop.example/box", **extra},
+    ])
+    shops_path = write_json(tmp_path / "shops.json", {"shop.example": MIXED_PROFILE})
+    monkeypatch.setattr("src.fetching.fetch_page", lambda url: page)
+
+    run_check(
+        config_path, tmp_path / "stock.json", "", tmp_path / "problems.json", tmp_path / "prices.json", shops_path,
+    )
+
+    stock = json.loads((tmp_path / "stock.json").read_text(encoding="utf-8"))
+    saved_prices = json.loads((tmp_path / "prices.json").read_text(encoding="utf-8"))
+    assert stock.get("Box") == expected_status # None = UNKNOWN is never saved
+    assert saved_prices.get("Box") == expected_price
+
 # --- The whole thing together ---
 
 def test_run_check_with_shop_profile(tmp_path, monkeypatch):
