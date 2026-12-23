@@ -227,6 +227,32 @@ Without a webhook the monitor still works, and alerts only appear in the log.
 `products.json` and `shops.json` are read again on every check, so in watch mode you can
 edit them without restarting.
 
+### Start with Windows
+
+To have the monitor running whenever you are logged in, without keeping a terminal open,
+use the script in `scripts/`. It creates one Windows scheduled task named "Stock monitor"
+that runs `python -m src.main --watch` in the background, with no window and **without
+administrator rights**. Look first at what it would do, then install it:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\startup.ps1 -DryRun   # only shows it
+powershell -ExecutionPolicy Bypass -File scripts\startup.ps1           # installs it
+powershell -ExecutionPolicy Bypass -File scripts\startup.ps1 -Remove   # uninstalls it
+```
+
+`-Interval 15` sets the minutes between checks (default 10). `-ExecutionPolicy Bypass`
+only applies to that one run: your computer's setting is not changed.
+
+The task starts a minute after you log in (so the network is ready), keeps running on
+battery, restarts up to 3 times if it stops with an error, and has **no time limit**
+(Windows would otherwise stop a task after 72 hours). It has no window, so look at
+`logs/stock_monitor.log` to see what it is doing.
+
+**Only one monitor can run at a time.** A second one (for example if you start it by hand
+while the background one is running) stops with a message instead of sending every alert
+twice and writing the same files at once. `--inspect` and `--test-notification` always work.
+The "lock" is held by Windows itself, so a crash or a power cut can't leave it stuck.
+
 ### History
 
 Every time something changes, one row is added to `data/history.csv`:
@@ -260,6 +286,7 @@ src/
 ├── structured_data.py  automatic mode: reading the page's schema.org product data
 ├── backoff.py      pausing a website that asks us to slow down
 ├── history.py      the CSV history of changes
+├── single_instance.py  makes sure only one monitor runs at a time
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
@@ -267,6 +294,7 @@ src/
 ├── storage.py      saving and loading the JSON files in data/
 └── log_setup.py    logging to the terminal and to logs/stock_monitor.log
 tests/              automated tests (pytest)
+scripts/            startup.ps1: start the monitor with Windows
 config/             templates (*.example.json) and your private products.json and shops.json
 data/               what the monitor remembers between checks (created automatically)
 logs/               log files (created automatically)
@@ -334,7 +362,3 @@ The full list, what you should do yourself, and the known limitations are in [SE
 - **Be gentle with shops**: the minimum interval is 2 minutes on purpose, and a shop that
   says "slow down" is left alone for a while. Only monitor sites that allow it, and check
   their terms of use.
-
-## Possible next steps
-
-- Start automatically with Windows (Task Scheduler)

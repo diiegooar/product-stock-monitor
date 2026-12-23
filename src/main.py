@@ -19,7 +19,7 @@ from pathlib import Path
 if not __package__:
     sys.exit("Please start the program from the project folder with:  python -m src.main")
 
-from src import config, inspection, monitor, notify
+from src import config, inspection, monitor, notify, single_instance
 from src.log_setup import logger, setup_logging
 
 # How often watch mode checks the shops, in minutes. The minimum protects the shops
@@ -83,6 +83,21 @@ def parse_args(argv=None):
     # argparse turns "--test-notification" into args.test_notification ("-" becomes "_")
     return parser.parse_args(argv)
 
+def acquire_instance_lock(lock_path):
+    """
+    Takes the "only one monitor" lock, or ends the program with a clear message if another
+    monitor already has it. sys.exit(1) stops the program with exit code 1, the usual way
+    to say "this did not work" (0 means success).
+    """
+    try:
+        return single_instance.acquire(lock_path)
+    except single_instance.AlreadyRunningError:
+        logger.error(
+            "Another monitor is already running (perhaps the one that starts with Windows). "
+            "Only one can run at a time. To look at your products meanwhile, use --inspect"
+        )
+        sys.exit(1)
+
 def main():
     args = parse_args()
 
@@ -118,6 +133,11 @@ def main():
     if args.inspect:
         inspection.run_inspect(config_path, shops_path)
         return
+
+    # From here on the monitor WRITES data files, so only one copy may run (see single_instance.py).
+    # --inspect and --test-notification are above this line: they only look, so they can always run.
+    # The variable must stay alive until the end of main(): the lock lasts as long as it does.
+    instance_lock = acquire_instance_lock(project_root / "data" / "monitor.lock")
 
     if not args.watch:
         # Without --watch: check once and finish, like before

@@ -1,5 +1,6 @@
 """Where log messages go: the console and the log file."""
 import logging
+import sys
 from logging.handlers import RotatingFileHandler
 
 # One logger for the whole app. Every file uses this same logger (they import it from here).
@@ -22,8 +23,13 @@ def setup_logging(log_path, level=logging.INFO):
         logger.removeHandler(handler)
         handler.close()
 
-    console_handler = logging.StreamHandler()
-    console_handler.setFormatter(logging.Formatter("%(levelname)-8s %(message)s"))
+    # When the monitor starts with Windows it runs WITHOUT a window (with pythonw.exe), and
+    # then there is no terminal: sys.stderr is None. Writing to the console would have nowhere
+    # to go, so in that case only the log file is used.
+    console_handler = None
+    if sys.stderr is not None:
+        console_handler = logging.StreamHandler()
+        console_handler.setFormatter(logging.Formatter("%(levelname)-8s %(message)s"))
 
     file_handler = RotatingFileHandler(
         log_path,
@@ -37,5 +43,6 @@ def setup_logging(log_path, level=logging.INFO):
     ))
 
     logger.setLevel(level) # Messages below this level (e.g. DEBUG when level is INFO) are ignored
-    logger.addHandler(console_handler)
+    if console_handler is not None:
+        logger.addHandler(console_handler)
     logger.addHandler(file_handler)
