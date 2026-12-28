@@ -13,5 +13,5 @@ playwright==1.66.1
 pluggy==1.7.0
 Pygments==2.21.0
 pytest==9.2.0
-soupsieve==4.1.5
+soupsieve==4.1.6
 typing_extensions==4.16.0
