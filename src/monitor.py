@@ -4,7 +4,10 @@ from dataclasses import dataclass, field
 
 import httpx
 
-from src import alerts, backoff, config, detection, fetching, history, notify, prices, storage, structured_data
+from src import (
+    alerts, backoff, config, detection, fetching, heartbeat, history, notify, prices, storage,
+    structured_data,
+)
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -140,6 +143,7 @@ def check_one_product(product, position, memory):
     """
     Checks one product from products.json: reads its page, sends its alerts and updates memory.
     position is its place in the file (1, 2, 3...), useful to find a broken entry.
+    Returns how it ended (OK, PROBLEM, WAITING... see heartbeat.py), for the daily message.
     """
     problem = config.find_product_problem(product)
     settings = None
@@ -153,7 +157,7 @@ def check_one_product(product, position, memory):
             "%s in products.json is invalid: %s. Skipping it",
             config.product_label(product, position), problem,
         )
-        return
+        return heartbeat.INVALID
 
     name = settings["name"]
     url = settings["url"]
@@ -164,7 +168,7 @@ def check_one_product(product, position, memory):
     # .get("enabled", True): a product that doesn't say is enabled.
     if not settings.get("enabled", True):
         logger.info("Skipping %s: paused (\"enabled\": false)", name)
-        return
+        return heartbeat.PAUSED
 
     previous_status = memory.stock_data.get(name)
 
@@ -177,7 +181,7 @@ def check_one_product(product, position, memory):
             "Skipping %s: %s asked us to slow down. Next try after %s",
             name, website, backoff.local_time(pause_end),
         )
-        return
+        return heartbeat.WAITING
 
     logger.info("Checking %s", name)
     logger.debug("URL: %s | settings from: %s", url, settings["source"])
@@ -246,9 +250,13 @@ def check_one_product(product, position, memory):
 
     count_problem(memory, name, problem_reason)
 
+    if refused:
+        return heartbeat.WAITING
+    return heartbeat.PROBLEM if problem_reason else heartbeat.OK
+
 def run_check(
     config_path, data_path, webhook_url, problems_path, prices_path,
-    shops_path=None, backoff_path=None, history_path=None, pending_path=None,
+    shops_path=None, backoff_path=None, history_path=None, pending_path=None, heartbeat_path=None,
 ):
     """
     ONE round of checking: read the product list, check every product once,
@@ -269,6 +277,8 @@ def run_check(
     added as a row (see history.py). None = no history.
     pending_path is the file with the alerts Discord hasn't accepted yet (see alerts.py).
     None = an alert that can't be sent is lost.
+    heartbeat_path is the file with the date of the last daily "I'm alive" message (see
+    heartbeat.py). None = don't send that message.
     """
     logger.info("Stock check started")
 
@@ -287,11 +297,13 @@ def run_check(
 
     if products is None:
         logger.error("Skipping this check: could not load products")
+        heartbeat.send_if_due(webhook_url, heartbeat_path, None)
         return
 
     shops = config.load_shops(shops_path)
     if shops is None:
         logger.error("Skipping this check: could not load shop profiles")
+        heartbeat.send_if_due(webhook_url, heartbeat_path, None)
         return
     profiles, profile_problems = shops # a pair of values can be split into two variables
 
@@ -324,10 +336,11 @@ def run_check(
     if stock_was_damaged:
         send_alert(memory, notify.build_damaged_data_message())
 
+    outcomes = [] # how each product ended, for the daily message
     # enumerate(..., start=1) gives us a position number together with each product
     for position, product in enumerate(products, start=1):
         try:
-            check_one_product(product, position, memory)
+            outcomes.append(check_one_product(product, position, memory))
         except Exception as error:
             # Something nobody expected (a very strange page, a bug...). Only THIS product is
             # affected: we write the full error to the log and go on with the next one.
@@ -338,6 +351,7 @@ def run_check(
                 memory, product["name"] if has_name else label,
                 f"unexpected error ({type(error).__name__}), see logs/stock_monitor.log",
             )
+            outcomes.append(heartbeat.PROBLEM)
 
     # The waiting alerts are saved first. If the program is stopped between these lines,
     # an alert may arrive twice, but it can't be lost
@@ -351,6 +365,9 @@ def run_check(
         storage.save_stock_data(backoff_path, backoff_data)
     if history_path:
         history.append_rows(history_path, memory.history_rows)
+
+    # Last of all: the message says the check worked, so the check must be really finished
+    heartbeat.send_if_due(webhook_url, heartbeat_path, outcomes)
 
     logger.info("Stock check finished")
 

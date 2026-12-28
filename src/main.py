@@ -130,6 +130,9 @@ def main():
     backoff_path = project_root / "data" / "backoff.json" # websites that asked us to slow down
     history_path = project_root / "data" / "history.csv" # every restock and price change, for you to open
     pending_path = project_root / "data" / "pending_alerts.json" # alerts Discord hasn't accepted yet
+    # The daily "I'm alive" message is only for watch mode: a single check ends right away,
+    # so "I'm running" would not be true. None = don't send it
+    heartbeat_path = project_root / "data" / "heartbeat.json" if args.watch else None
 
     if args.inspect:
         inspection.run_inspect(config_path, shops_path)
@@ -145,7 +148,7 @@ def main():
     def check_once():
         monitor.run_check(
             config_path, data_path, webhook_url, problems_path, prices_path,
-            shops_path, backoff_path, history_path, pending_path,
+            shops_path, backoff_path, history_path, pending_path, heartbeat_path,
         )
 
     if not args.watch:

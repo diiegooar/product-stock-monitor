@@ -22,6 +22,9 @@ Discord messages like these:
 > ⚠️ **Pokemon Box** could not be read for 5 checks in a row.
 > Last problem: the button or its text was not recognized (result UNKNOWN)
 
+> 💚 **Stock monitor is running** (28 Dec, 09:04)
+> Last check: 4 products read correctly
+
 And a log of every check, in the terminal and in `logs/stock_monitor.log`:
 
 ```text
@@ -66,6 +69,9 @@ INFO     Next check in 10 minutes
 - **No lost alerts**: if Discord or your internet is down, the alert waits in
   `data/pending_alerts.json` and is sent at the next check that reaches Discord, marked as
   delayed. After 24 hours it is dropped, because the news is too old to be useful.
+- **Daily "I'm alive" message**: a stopped program can't tell you that it stopped, so in
+  watch mode the monitor says once a day that it's running and how the last check went.
+  A day without that message means something is wrong. See [Daily message](#daily-message).
 - **Robust**: one product failing, even with an unexpected error, never stops the others.
   Files are saved in one step, so a power cut can't leave them half-written. If the saved
   statuses are damaged anyway, the monitor tells you on Discord, keeps the damaged file as
@@ -215,7 +221,6 @@ own fields always win over its shop profile.
 | `out_of_stock_text` | product or profile | Button texts that mean "sold out". |
 | `price_selector` | product or profile | CSS selectors for the price. Optional with selectors; in automatic mode it replaces the product data's price. |
 | `use_browser` | product or profile | `true` to read the page with the hidden browser, for shops that build pages with JavaScript. Slower (a few seconds per product), so only use it where needed. |
-
 | `enabled` | product or profile | `false` pauses the product (or, in a profile, every product of that shop) without deleting it. Nothing it remembers is lost, so a restock while it was paused is still detected when you turn it back on. `--inspect` still shows paused products. |
 
 `stock_selector`, `in_stock_text` and `out_of_stock_text` go together: all three or none.
@@ -274,6 +279,21 @@ while the background one is running) stops with a message instead of sending eve
 twice and writing the same files at once. `--inspect` and `--test-notification` always work.
 The "lock" is held by Windows itself, so a crash or a power cut can't leave it stuck.
 
+### Daily message
+
+In watch mode, the first check after 9:00 (your computer's clock) sends one Discord message
+that says the monitor is running and how that check went:
+
+| You see | It means |
+|---|---|
+| 💚 | Every product was read correctly (apart from the ones you paused). |
+| ⚠️ | It's running, but some products can't be checked. The message says how many and why. |
+| No message that day | The monitor isn't running, or it has no internet. Start it again and look at `logs/stock_monitor.log`. |
+
+If the computer is off or asleep at 9:00, the message comes at the first check after that.
+If Discord can't be reached, it is tried again at the next check. To change the hour, edit
+`SEND_FROM_HOUR` in `src/heartbeat.py`.
+
 ### History
 
 Every time something changes, one row is added to `data/history.csv`:
@@ -312,6 +332,7 @@ src/
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
 ├── alerts.py       keeping alerts that could not be sent, and sending them later
+├── heartbeat.py    the daily "I'm alive" message
 ├── config.py       reading and validating products.json, shops.json and .env
 ├── storage.py      saving and loading the JSON files in data/
 └── log_setup.py    logging to the terminal and to logs/stock_monitor.log
@@ -356,6 +377,9 @@ vulnerabilities on every push and every week.
 - **An alert twice is better than never**: when it's unclear whether Discord got a message
   (for example a timeout), it is sent again. A repeated alert is a small nuisance; a missed
   restock is the one thing this program must avoid.
+- **Silence is the alarm**: a crash or a computer that is off can't send a warning, so the
+  monitor reports that it's fine once a day and you notice when it doesn't. The message is
+  sent after the check is finished, and shows ⚠️ if something could not be checked.
 - **`UNKNOWN` is never saved as a status**: if the page can't be read for a while, the last
   real status is kept, so a restock during that time is still detected afterwards.
 - **A missing price keeps the last known price**, so a temporary glitch can't hide a real
