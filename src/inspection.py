@@ -195,12 +195,15 @@ def run_inspect(config_path, shops_path=None):
         return
     profiles, profile_problems = shops
 
+    seen_names = set() # to find two products with the same name
     for position, product in enumerate(products, start=1):
         print() # an empty line between products
         problem = config.find_product_problem(product)
         settings = None
         if not problem:
             settings, problem = config.resolve_product(product, profiles, profile_problems)
+        if not problem:
+            problem = config.repeated_name_problem(settings, seen_names)
         if problem:
             print(f"=== {config.product_label(product, position)} ===\nInvalid in products.json: {problem}")
             continue

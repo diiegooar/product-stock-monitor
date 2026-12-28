@@ -194,6 +194,21 @@ def product_label(product, position):
         return f'Product #{position} ("{product["name"]}")'
     return f"Product #{position}"
 
+def repeated_name_problem(settings, seen_names):
+    """
+    The monitor remembers each product by its name. Two products with the same name would
+    overwrite each other's status and cause false restock alerts, so only the first is used.
+
+    seen_names is a set with the names found so far; this function adds the new one.
+    Paused products don't count: they are not checked, so they can't mix anything up.
+    """
+    if not settings.get("enabled", True):
+        return None
+    if settings["name"] in seen_names:
+        return "another product above has the same name. Give each product its own name"
+    seen_names.add(settings["name"])
+    return None
+
 # --- Shop profiles (config/shops.json) ---
 
 def load_shops(shops_path):

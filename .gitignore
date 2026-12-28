@@ -16,6 +16,9 @@ data/backoff.json
 data/history.csv
 data/monitor.lock
 data/prices.json
+data/pending_alerts.json
+data/*.tmp
+data/*.broken.json
 
 # Log files
 logs/

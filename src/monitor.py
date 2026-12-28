@@ -1,9 +1,10 @@
 """The heart of the monitor: checking products, the watch loop and counting problems."""
 import time
+from dataclasses import dataclass, field
 
 import httpx
 
-from src import backoff, config, detection, fetching, history, notify, prices, storage, structured_data
+from src import alerts, backoff, config, detection, fetching, history, notify, prices, storage, structured_data
 from src.log_setup import logger
 
 # After how many problem checks IN A ROW (page not downloaded, or result UNKNOWN) you get
@@ -89,9 +90,165 @@ def has_price_dropped(previous_price, current_price):
         return False
     return current_price < previous_price
 
+@dataclass
+class Memory:
+    """
+    Everything the monitor knows during one round, kept together so it can be passed to
+    other functions as ONE value instead of ten.
+
+    @dataclass is a shortcut: Python writes the code that creates the object from this list
+    of names. field(default_factory=list) means "start with a new empty list".
+    """
+    webhook_url: str
+    profiles: dict          # shop profiles, and what's wrong with the invalid ones
+    profile_problems: dict
+    stock_data: dict        # {product name: last status}
+    problem_counts: dict    # {product name: problem checks in a row}
+    price_data: dict        # {product name: last price}
+    backoff_data: dict      # {website: {"strikes": ..., "until": ...}} for websites that asked us to slow down
+    pending_alerts: list    # alerts Discord hasn't accepted yet (see alerts.py)
+    history_rows: list = field(default_factory=list) # this round's changes, written to the history at the end
+    seen_names: set = field(default_factory=set)     # to find two products with the same name
+
+def send_alert(memory, message):
+    """Sends a Discord message, or keeps it for the next round if Discord can't be reached."""
+    alerts.send_or_keep(memory.webhook_url, message, memory.pending_alerts)
+
+def count_problem(memory, name, problem_reason):
+    """
+    Counts the problem checks in a row of one product, and warns you (once) if it keeps
+    happening. problem_reason=None means this check went fine.
+    """
+    previous_count = memory.problem_counts.get(name, 0)
+    if not isinstance(previous_count, int):
+        previous_count = 0 # the file was damaged or edited by hand: count again
+
+    count, alert = track_problem(previous_count, problem_reason is not None)
+    if count > 0:
+        memory.problem_counts[name] = count
+    else:
+        memory.problem_counts.pop(name, None) # remove the product from the counts: no problem now
+
+    if alert == "problem":
+        logger.warning("%s has had %d problem checks in a row", name, count)
+        send_alert(memory, notify.build_problem_message(name, count, problem_reason))
+    elif alert == "recovered":
+        logger.info("%s can be read again", name)
+        send_alert(memory, notify.build_recovered_message(name))
+
+def check_one_product(product, position, memory):
+    """
+    Checks one product from products.json: reads its page, sends its alerts and updates memory.
+    position is its place in the file (1, 2, 3...), useful to find a broken entry.
+    """
+    problem = config.find_product_problem(product)
+    settings = None
+    if not problem:
+        # The final settings: the product's own, its shop profile, or automatic mode
+        settings, problem = config.resolve_product(product, memory.profiles, memory.profile_problems)
+    if not problem:
+        problem = config.repeated_name_problem(settings, memory.seen_names)
+    if problem:
+        logger.warning(
+            "%s in products.json is invalid: %s. Skipping it",
+            config.product_label(product, position), problem,
+        )
+        return
+
+    name = settings["name"]
+    url = settings["url"]
+    automatic = settings["mode"] == "automatic"
+
+    # "enabled": false pauses a product without deleting it. Nothing is downloaded and
+    # nothing saved about it changes, so when you turn it back on it continues where it was.
+    # .get("enabled", True): a product that doesn't say is enabled.
+    if not settings.get("enabled", True):
+        logger.info("Skipping %s: paused (\"enabled\": false)", name)
+        return
+
+    previous_status = memory.stock_data.get(name)
+
+    # Is this website paused because it asked us to slow down? Then we don't visit it.
+    # Nothing is changed for the product: its status, price and problem count stay as they were.
+    website = backoff.website_of(url)
+    pause_end = backoff.paused_until(memory.backoff_data, website, backoff.now_utc())
+    if pause_end:
+        logger.info(
+            "Skipping %s: %s asked us to slow down. Next try after %s",
+            name, website, backoff.local_time(pause_end),
+        )
+        return
+
+    logger.info("Checking %s", name)
+    logger.debug("URL: %s | settings from: %s", url, settings["source"])
+
+    # .get() returns None when a setting isn't there (they are optional)
+    price_selectors = settings.get("price_selector")
+
+    result = check_product(
+        url,
+        settings.get("stock_selector"), # None in automatic mode
+        settings.get("in_stock_text"),
+        settings.get("out_of_stock_text"),
+        price_selectors,
+        settings.get("use_browser", False), # False if nothing says otherwise
+    )
+
+    # problem_reason stays None when everything went fine
+    problem_reason = None
+
+    # The shop said "slow down": pause the whole website, longer each time it happens.
+    # Any other answer means the website talked to us normally: forget its strikes.
+    refused = result["refused"]
+    if refused:
+        pause_end = backoff.record_refusal(memory.backoff_data, website, refused.retry_after, backoff.now_utc())
+        logger.warning(
+            "%s answered %d. Pausing all its products until %s",
+            website, refused.status_code, backoff.local_time(pause_end),
+        )
+    elif result["error"] is None and backoff.record_success(memory.backoff_data, website):
+        logger.info("%s answers normally again", website)
+
+    if result["error"] is None:
+        current_status = result["status"]
+
+        logger.info("%s: %s", name, current_status)
+
+        if has_restocked(previous_status, current_status):
+            logger.info("RESTOCKED: %s", name)
+            send_alert(memory, notify.build_restock_message(name, url))
+        if current_status in (detection.IN_STOCK, detection.OUT_OF_STOCK):
+            memory.stock_data[name] = current_status
+        elif automatic:
+            problem_reason = (
+                "the page has no product data the monitor can read automatically "
+                "(add selectors to the product or a shop profile)"
+            )
+        else:
+            problem_reason = "the button or its text was not recognized (result UNKNOWN)"
+
+        # Prices are tracked when you gave a price_selector, and in automatic mode
+        # (the page's product data includes the price). If automatic mode found no
+        # product data at all, that problem is already reported above: no price warning too.
+        # We read the last price BEFORE check_price, because check_price replaces it
+        previous_price = memory.price_data.get(name)
+        if price_selectors or (automatic and current_status != detection.UNKNOWN):
+            check_price(name, url, result["price"], memory, current_status)
+
+        # Anything new since the last check? Then it goes in the history
+        event = history.describe_changes(previous_status, current_status, previous_price, result["price"])
+        if event:
+            memory.history_rows.append(history.make_row(name, memory.stock_data.get(name), result["price"], event))
+    else:
+        # One product failing is not fatal: we log it and move on to the next one
+        logger.warning("Check failed for %s: %s", name, result["error"])
+        problem_reason = f"the page could not be downloaded ({result['error'][:150]})"
+
+    count_problem(memory, name, problem_reason)
+
 def run_check(
     config_path, data_path, webhook_url, problems_path, prices_path,
-    shops_path=None, backoff_path=None, history_path=None,
+    shops_path=None, backoff_path=None, history_path=None, pending_path=None,
 ):
     """
     ONE round of checking: read the product list, check every product once,
@@ -110,8 +267,21 @@ def run_check(
     None = remember them only during this round.
     history_path is the CSV file where every change (restock, sold out, price move) is
     added as a row (see history.py). None = no history.
+    pending_path is the file with the alerts Discord hasn't accepted yet (see alerts.py).
+    None = an alert that can't be sent is lost.
     """
     logger.info("Stock check started")
+
+    # First of all, the alerts Discord didn't accept last time. This comes before everything
+    # else, so a mistake in products.json can't hold back an alert that is already waiting
+    pending_data = storage.load_stock_data(pending_path) if pending_path else {}
+    if pending_data is None:
+        logger.warning("The alerts waiting to be sent could not be read. Starting an empty list")
+        pending_data = {}
+    pending_alerts = alerts.read_pending(pending_data)
+    if pending_alerts:
+        alerts.resend_pending(webhook_url, pending_alerts)
+        storage.save_stock_data(pending_path, {"alerts": pending_alerts})
 
     products = config.load_products(config_path)
 
@@ -125,11 +295,7 @@ def run_check(
         return
     profiles, profile_problems = shops # a pair of values can be split into two variables
 
-    stock_data = storage.load_stock_data(data_path) # If you load the data after the loop, you won't have the previous statuses available when checking each product. So we load the data before
-
-    if stock_data is None:
-        logger.error("Skipping this check: could not load stock data")
-        return
+    stock_data, stock_was_damaged = storage.load_or_start_again(data_path) # If you load the data after the loop, you won't have the previous statuses available when checking each product. So we load the data before
 
     # It's also a dictionary {product name: count}, so the same load function works.
     # If this file is broken, we just start counting again: it's not worth stopping the check.
@@ -151,132 +317,32 @@ def run_check(
         logger.warning("Saved back-off pauses could not be read. Starting them again")
         backoff_data = {}
 
-    # The changes found in this round. They are written to the history file together, once,
-    # at the end: one write instead of one per product.
-    history_rows = []
+    memory = Memory(
+        webhook_url, profiles, profile_problems,
+        stock_data, problem_counts, price_data, backoff_data, pending_alerts,
+    )
+    if stock_was_damaged:
+        send_alert(memory, notify.build_damaged_data_message())
 
-    # enumerate(..., start=1) gives us a position number, useful to find a broken entry in products.json
+    # enumerate(..., start=1) gives us a position number together with each product
     for position, product in enumerate(products, start=1):
-        problem = config.find_product_problem(product)
-        settings = None
-        if not problem:
-            # The final settings: the product's own, its shop profile, or automatic mode
-            settings, problem = config.resolve_product(product, profiles, profile_problems)
-        if problem:
-            logger.warning(
-                "%s in products.json is invalid: %s. Skipping it",
-                config.product_label(product, position), problem,
+        try:
+            check_one_product(product, position, memory)
+        except Exception as error:
+            # Something nobody expected (a very strange page, a bug...). Only THIS product is
+            # affected: we write the full error to the log and go on with the next one.
+            label = config.product_label(product, position)
+            logger.exception("Unexpected error while checking %s. Going on with the next one", label)
+            has_name = isinstance(product, dict) and isinstance(product.get("name"), str)
+            count_problem(
+                memory, product["name"] if has_name else label,
+                f"unexpected error ({type(error).__name__}), see logs/stock_monitor.log",
             )
-            continue
 
-        name = settings["name"]
-        url = settings["url"]
-        automatic = settings["mode"] == "automatic"
-
-        # "enabled": false pauses a product without deleting it. Nothing is downloaded and
-        # nothing saved about it changes, so when you turn it back on it continues where it was.
-        # .get("enabled", True): a product that doesn't say is enabled.
-        if not settings.get("enabled", True):
-            logger.info("Skipping %s: paused (\"enabled\": false)", name)
-            continue
-
-        previous_status = stock_data.get(name)
-
-        # Is this website paused because it asked us to slow down? Then we don't visit it.
-        # Nothing is changed for the product: its status, price and problem count stay as they were.
-        website = backoff.website_of(url)
-        pause_end = backoff.paused_until(backoff_data, website, backoff.now_utc())
-        if pause_end:
-            logger.info(
-                "Skipping %s: %s asked us to slow down. Next try after %s",
-                name, website, backoff.local_time(pause_end),
-            )
-            continue
-
-        logger.info("Checking %s", name)
-        logger.debug("URL: %s | settings from: %s", url, settings["source"])
-
-        # .get() returns None when a setting isn't there (they are optional)
-        price_selectors = settings.get("price_selector")
-
-        result = check_product(
-            url,
-            settings.get("stock_selector"), # None in automatic mode
-            settings.get("in_stock_text"),
-            settings.get("out_of_stock_text"),
-            price_selectors,
-            settings.get("use_browser", False), # False if nothing says otherwise
-        )
-
-        # problem_reason stays None when everything went fine
-        problem_reason = None
-
-        # The shop said "slow down": pause the whole website, longer each time it happens.
-        # Any other answer means the website talked to us normally: forget its strikes.
-        refused = result["refused"]
-        if refused:
-            pause_end = backoff.record_refusal(backoff_data, website, refused.retry_after, backoff.now_utc())
-            logger.warning(
-                "%s answered %d. Pausing all its products until %s",
-                website, refused.status_code, backoff.local_time(pause_end),
-            )
-        elif result["error"] is None and backoff.record_success(backoff_data, website):
-            logger.info("%s answers normally again", website)
-
-        if result["error"] is None:
-            current_status = result["status"]
-
-            logger.info("%s: %s", name, current_status)
-
-            if has_restocked(previous_status, current_status):
-                logger.info("RESTOCKED: %s", name)
-                if webhook_url:
-                    notify.send_discord_notification(webhook_url, notify.build_restock_message(name, url))
-            if current_status in (detection.IN_STOCK, detection.OUT_OF_STOCK):
-                stock_data[name] = current_status
-            elif automatic:
-                problem_reason = (
-                    "the page has no product data the monitor can read automatically "
-                    "(add selectors to the product or a shop profile)"
-                )
-            else:
-                problem_reason = "the button or its text was not recognized (result UNKNOWN)"
-
-            # Prices are tracked when you gave a price_selector, and in automatic mode
-            # (the page's product data includes the price). If automatic mode found no
-            # product data at all, that problem is already reported above: no price warning too.
-            # We read the last price BEFORE check_price, because check_price replaces it
-            previous_price = price_data.get(name)
-            if price_selectors or (automatic and current_status != detection.UNKNOWN):
-                check_price(name, url, result["price"], price_data, webhook_url, current_status)
-
-            # Anything new since the last check? Then it goes in the history
-            event = history.describe_changes(previous_status, current_status, previous_price, result["price"])
-            if event:
-                history_rows.append(history.make_row(name, stock_data.get(name), result["price"], event))
-        else:
-            # One product failing is not fatal: we log it and move on to the next one
-            logger.warning("Check failed for %s: %s", name, result["error"])
-            problem_reason = f"the page could not be downloaded ({result['error'][:150]})"
-
-        # Count problems in a row, and warn you (once) if it keeps happening
-        count, alert = track_problem(problem_counts.get(name, 0), problem_reason is not None)
-        if count > 0:
-            problem_counts[name] = count
-        else:
-            problem_counts.pop(name, None) # remove the product from the counts: no problem now
-
-        if alert == "problem":
-            logger.warning("%s has had %d problem checks in a row", name, count)
-            if webhook_url:
-                notify.send_discord_notification(
-                    webhook_url, notify.build_problem_message(name, count, problem_reason)
-                )
-        elif alert == "recovered":
-            logger.info("%s can be read again", name)
-            if webhook_url:
-                notify.send_discord_notification(webhook_url, notify.build_recovered_message(name))
-
+    # The waiting alerts are saved first. If the program is stopped between these lines,
+    # an alert may arrive twice, but it can't be lost
+    if pending_path:
+        storage.save_stock_data(pending_path, {"alerts": pending_alerts})
     if storage.save_stock_data(data_path, stock_data):
         logger.debug("Stock data saved to %s", data_path)
     storage.save_stock_data(problems_path, problem_counts)
@@ -284,16 +350,16 @@ def run_check(
     if backoff_path:
         storage.save_stock_data(backoff_path, backoff_data)
     if history_path:
-        history.append_rows(history_path, history_rows)
+        history.append_rows(history_path, memory.history_rows)
 
     logger.info("Stock check finished")
 
-def check_price(name, url, current_price, price_data, webhook_url, status=None):
+def check_price(name, url, current_price, memory, status=None):
     """
     Handles the price of one product: logs it, compares it with the last one saved,
     sends a Discord alert if it dropped, and remembers the new price.
 
-    price_data is the dictionary {product name: last price}. Changing it here also
+    memory.price_data is the dictionary {product name: last price}. Changing it here also
     changes it for run_check (it's the same dictionary, not a copy), which saves it at the end.
     status is the stock status of this check, used to decide how worrying a missing price is.
     """
@@ -308,7 +374,7 @@ def check_price(name, url, current_price, price_data, webhook_url, status=None):
             logger.warning("Price not found for %s. Run --inspect to check price_selector", name)
         return
 
-    previous_price = price_data.get(name)
+    previous_price = memory.price_data.get(name)
     logger.info("%s price: %s", name, prices.format_price(current_price))
 
     if has_price_dropped(previous_price, current_price):
@@ -316,13 +382,9 @@ def check_price(name, url, current_price, price_data, webhook_url, status=None):
             "PRICE DROP: %s from %s to %s",
             name, prices.format_price(previous_price), prices.format_price(current_price),
         )
-        if webhook_url:
-            notify.send_discord_notification(
-                webhook_url,
-                notify.build_price_drop_message(name, previous_price, current_price, url),
-            )
+        send_alert(memory, notify.build_price_drop_message(name, previous_price, current_price, url))
 
-    price_data[name] = current_price
+    memory.price_data[name] = current_price
 
 def run_watch(check_once, interval_seconds, sleep=time.sleep, max_rounds=None):
     """

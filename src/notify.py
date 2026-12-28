@@ -29,6 +29,20 @@ def build_problem_message(name, count, reason):
 def build_recovered_message(name):
     return f"✅ **{name}** can be read again. Monitoring is back to normal."
 
+def build_delayed_message(message, since):
+    """
+    An alert that arrives late says so: the product may be sold out again by now.
+    astimezone() turns the saved UTC time into your computer's local time ("27 Dec, 10:30").
+    """
+    when = since.astimezone().strftime("%d %b, %H:%M")
+    return f"{message}\n⏰ Delayed: this is from {when}, but Discord could not be reached then."
+
+def build_damaged_data_message():
+    return (
+        "⚠️ The file with the last status of your products was damaged, so I started a new one.\n"
+        "A restock at this exact moment could be missed: have a quick look at your products."
+    )
+
 def send_discord_notification(webhook_url, message):
     """
     Sends a message to a Discord channel through a "webhook".
@@ -66,7 +80,8 @@ def send_discord_notification(webhook_url, message):
             error.response.status_code,
         )
         return False
-    except httpx.HTTPError as error:
-        # We never reached Discord (no internet, timeout...). Again, no link in the log.
+    except (httpx.HTTPError, httpx.InvalidURL) as error:
+        # We never reached Discord (no internet, timeout...), or the link in .env has a typo
+        # that makes it an impossible address (InvalidURL). Again, no link in the log.
         logger.warning("Could not send Discord notification: %s", type(error).__name__)
         return False

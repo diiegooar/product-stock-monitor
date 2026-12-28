@@ -63,9 +63,13 @@ INFO     Next check in 10 minutes
   the shop is down...), you get one warning, and a second message when it works again.
 - **Clear configuration errors**: a mistake in `products.json` is explained in words, for
   example `unknown field "price_selecter". Did you mean "price_selector"?`
-- **Robust**: one product failing never stops the others, a damaged file is reported in
-  the log instead of crashing the program, and an unexpected error in watch mode is logged
-  and retried on the next round.
+- **No lost alerts**: if Discord or your internet is down, the alert waits in
+  `data/pending_alerts.json` and is sent at the next check that reaches Discord, marked as
+  delayed. After 24 hours it is dropped, because the news is too old to be useful.
+- **Robust**: one product failing, even with an unexpected error, never stops the others.
+  Files are saved in one step, so a power cut can't leave them half-written. If the saved
+  statuses are damaged anyway, the monitor tells you on Discord, keeps the damaged file as
+  `data/stock_data.broken.json` and starts again.
 - **Secure by design**: the webhook link stays in a git-ignored `.env` file and never
   reaches the logs, pages can't reach your home network, page size is limited, and
   dependencies are audited automatically. See [Security](#security).
@@ -203,7 +207,7 @@ own fields always win over its shop profile.
 
 | Field | Where | What it is |
 |---|---|---|
-| `name` | product (required) | Any name. Used in messages and to remember the product's status. |
+| `name` | product (required) | Any name, different for each product. Used in messages and to remember the product's status, so a second active product with the same name is skipped (`--inspect` tells you). |
 | `url` | product (required) | The product page, starting with `http://` or `https://`. |
 | `variant` | product | Which version to watch, filled into `{variant}` in its shop profile. Letters, numbers, spaces, `-` and `_`. |
 | `stock_selector` | product or profile | CSS selectors for the buy button. Tried in order, the first one found is used. |
@@ -307,6 +311,7 @@ src/
 ├── prices.py       reading prices ("1.299,99 €" -> 1299.99)
 ├── inspection.py   the --inspect report
 ├── notify.py       Discord messages
+├── alerts.py       keeping alerts that could not be sent, and sending them later
 ├── config.py       reading and validating products.json, shops.json and .env
 ├── storage.py      saving and loading the JSON files in data/
 └── log_setup.py    logging to the terminal and to logs/stock_monitor.log
@@ -348,6 +353,9 @@ vulnerabilities on every push and every week.
 - **Alerts only on changes**: a restock is a change from `OUT_OF_STOCK` to `IN_STOCK`,
   so you get one message per restock, not one per check. Problem warnings are sent once,
   when a problem reaches 5 checks in a row.
+- **An alert twice is better than never**: when it's unclear whether Discord got a message
+  (for example a timeout), it is sent again. A repeated alert is a small nuisance; a missed
+  restock is the one thing this program must avoid.
 - **`UNKNOWN` is never saved as a status**: if the page can't be read for a while, the last
   real status is kept, so a restock during that time is still detected afterwards.
 - **A missing price keeps the last known price**, so a temporary glitch can't hide a real

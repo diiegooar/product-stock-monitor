@@ -129,6 +129,7 @@ def main():
     prices_path = project_root / "data" / "prices.json"
     backoff_path = project_root / "data" / "backoff.json" # websites that asked us to slow down
     history_path = project_root / "data" / "history.csv" # every restock and price change, for you to open
+    pending_path = project_root / "data" / "pending_alerts.json" # alerts Discord hasn't accepted yet
 
     if args.inspect:
         inspection.run_inspect(config_path, shops_path)
@@ -139,25 +140,24 @@ def main():
     # The variable must stay alive until the end of main(): the lock lasts as long as it does.
     instance_lock = acquire_instance_lock(project_root / "data" / "monitor.lock")
 
-    if not args.watch:
-        # Without --watch: check once and finish, like before
+    # A function inside a function: it remembers all the paths above, so running one round
+    # is just check_once(). Both ways of running (once, or watching) use the same one.
+    def check_once():
         monitor.run_check(
             config_path, data_path, webhook_url, problems_path, prices_path,
-            shops_path, backoff_path, history_path,
+            shops_path, backoff_path, history_path, pending_path,
         )
+
+    if not args.watch:
+        # Without --watch: check once and finish
+        check_once()
         return
 
     logger.info("Watching products every %d minutes. Press Ctrl+C to stop", args.interval)
     try:
-        # lambda creates a tiny function without a name. run_watch calls it every round,
-        # and it runs run_check with our eight values.
-        monitor.run_watch(
-            lambda: monitor.run_check(
-                config_path, data_path, webhook_url, problems_path, prices_path,
-                shops_path, backoff_path, history_path,
-            ),
-            args.interval * 60, # minutes -> seconds, because time.sleep counts in seconds
-        )
+        # check_once WITHOUT parentheses: we hand over the function itself, and run_watch
+        # calls it every round
+        monitor.run_watch(check_once, args.interval * 60) # minutes -> seconds
     except KeyboardInterrupt:
         # Pressing Ctrl+C in the terminal raises KeyboardInterrupt. We catch it
         # to say goodbye politely instead of printing a long error.
